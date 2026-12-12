@@ -22,10 +22,6 @@
   <a href="https://github.com/OpenFluxTeam/OpenFlux">Core</a> · <a href="https://github.com/OpenFluxTeam/OpenFluxDesktop">Desktop</a> · <a href="https://github.com/OpenFluxTeam/OpenFluxAndroid">Android</a> · <a href="https://testflight.apple.com/join/BwnAcdus">iOS (TestFlight, скоро в App Store)</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/home-states.png" alt="Приложения OpenFlux на телефоне: выключено, подключение, подключено" width="760">
-</p>
-
 Исследовательский инструмент сетевого стека. IPv4 TCP/UDP-туннель с подключаемыми
 транспортами, батчированным zstd-кодеком и двумя бэкендами выходной ноды
 (L3 raw forward / L4 gVisor proxy).
@@ -81,10 +77,6 @@
 > **Android-приложение** - [OpenFluxTeam/OpenFluxAndroid](https://github.com/OpenFluxTeam/OpenFluxAndroid),
 > **desktop-приложение** - [OpenFluxTeam/OpenFluxDesktop](https://github.com/OpenFluxTeam/OpenFluxDesktop),
 > общий модуль обоих - [OpenFluxTeam/OpenFluxClientShared](https://github.com/OpenFluxTeam/OpenFluxClientShared).
-
-<p align="center">
-  <img src="docs/images/desktop-home.png" alt="Приложение для компьютера, подключено" width="820">
-</p>
 
 ## Архитектура
 

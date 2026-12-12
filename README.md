@@ -22,10 +22,6 @@
   <a href="https://github.com/OpenFluxTeam/OpenFlux">Core</a> · <a href="https://github.com/OpenFluxTeam/OpenFluxDesktop">Desktop</a> · <a href="https://github.com/OpenFluxTeam/OpenFluxAndroid">Android</a> · <a href="https://testflight.apple.com/join/BwnAcdus">iOS (TestFlight; the App Store release is coming)</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/home-states.png" alt="The OpenFlux apps on a phone: off, connecting, connected" width="760">
-</p>
-
 Network stack research tool. IPv4 TCP/UDP tunnel with pluggable transports
 (including a signed JS scripting engine for writing new ones), a batched +
 zstd codec, and two exit-node backends (L3 raw forward / L4 gVisor proxy).
@@ -79,10 +75,6 @@ The original code is provided **as is**, **without any warranties**.
 > **Android app** - [OpenFluxTeam/OpenFluxAndroid](https://github.com/OpenFluxTeam/OpenFluxAndroid),
 > **desktop app** - [OpenFluxTeam/OpenFluxDesktop](https://github.com/OpenFluxTeam/OpenFluxDesktop),
 > the module they share - [OpenFluxTeam/OpenFluxClientShared](https://github.com/OpenFluxTeam/OpenFluxClientShared).
-
-<p align="center">
-  <img src="docs/images/desktop-home.png" alt="The desktop app, connected" width="820">
-</p>
 
 ## How it works
 
