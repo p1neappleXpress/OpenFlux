@@ -23,7 +23,15 @@ const (
 	batchQueueDepth      = 256 // At most 16 MiB of queued packet data.
 	defaultQueueKB       = 512 // queued data waits behind at most this much
 	ctrlQueueDepth       = 64  // control frames waiting for the carrier, see TrySend
+	defaultFastBytes     = 0   // see BatchedTransport.fastBytes: off unless asked
 	defaultStuckMs       = 3000
+
+	// How much data must be waiting for a small packet to go ahead of it (dataWaits).
+	fastBacklogPackets = 2
+	fastBacklogBytes   = 32 << 10
+	// urgentFrameBytes is the most a small packet's batch holds: one lane packet of the stripe
+	// (1250 bytes with its headers), so that it goes out as one piece.
+	urgentFrameBytes = 1200
 
 	// strictBatchHint is the largest BatchSizeHinter value that is a hard limit and not a target.
 	strictBatchHint = 4096
@@ -36,6 +44,21 @@ var ErrCarrierStuck = errors.New("batched transport: the carrier takes nothing")
 
 // ErrQueueFull is what TrySend returns when the control queue has no room.
 var ErrQueueFull = errors.New("batched transport: control queue full")
+
+// Backlogged is a transport that tells how many bytes of what it was given
+// still wait in it. The batcher asks the carrier below when a small packet
+// comes: the data that holds the lanes back may all be down there.
+type Backlogged interface {
+	Backlog() int
+}
+
+// UrgentSender is a transport that takes a frame ahead of the frames it has
+// queued. The batcher asks so for a batch that holds a small packet (see
+// BatchedTransport.fastBytes): what a person waits for while a download fills
+// the lanes. A transport without it treats the frame as any other.
+type UrgentSender interface {
+	SendUrgent(data []byte) error
+}
 
 // BatchedTransport replaces the old per-packet CompressedTransport. It queues
 // outgoing tunnel packets, coalesces bursts into a single framed+zstd batch per
@@ -51,6 +74,29 @@ type BatchedTransport struct {
 	Transport
 
 	queue chan []byte
+	// fast carries the packets no longer than fastBytes (SendOwned) once data
+	// waits: they go ahead of the queued data, and a batch that holds one
+	// leaves as urgent. queuedLarge counts the packets over fastBytes waiting
+	// in queue.
+	//
+	// fastBytes (OPENFLUX_FAST_BYTES; 1100 marks all but a full segment) is
+	// the largest packet that goes ahead of the data already waiting, once a
+	// download's worth of data waits (dataWaits). Under a download every batch
+	// is full, so at this layer a reply, an ACK, a game or a voice packet would
+	// otherwise queue behind megabytes of someone else's segments for as long
+	// as the lanes take to carry them. The tunnel carries IP packets: no order
+	// is needed between two packets, and TCP puts the segments of one flow
+	// right itself.
+	//
+	// Off by default (0). It needs a queue to go ahead of, and a carrier over
+	// an SFU (telemost) keeps none that this can see: what holds a small packet
+	// back there is in flight on the lanes and inside the SFU, and the
+	// carrier's queue stayed far below fastBacklogBytes through whole live
+	// downloads, so nothing ever went ahead. Where the queue is deep - a slow
+	// carrier, seconds of data waiting - it has not been run live yet.
+	fast        chan []byte
+	fastBytes   int
+	queuedLarge atomic.Int64
 	// ctrl carries control frames (TrySend): they go out ahead of the queued data, and a full ctrl drops
 	// the frame, so nothing that sends one can be held by a carrier that takes nothing.
 	ctrl chan []byte
@@ -113,6 +159,8 @@ func NewBatchedTransport(inner Transport, batchBytesHint ...int) *BatchedTranspo
 		Transport:     inner,
 		pooled:        enc,
 		queue:         make(chan []byte, batchQueueDepth),
+		fast:          make(chan []byte, ctrlQueueDepth),
+		fastBytes:     min(envInt("OPENFLUX_FAST_BYTES", defaultFastBytes), 65535),
 		ctrl:          make(chan []byte, ctrlQueueDepth),
 		stuckAfter:    time.Duration(envInt("OPENFLUX_BATCH_STUCK_MS", defaultStuckMs)) * time.Millisecond,
 		lingerMs:      envInt("OPENFLUX_BATCH_LINGER_MS", defaultLingerMs),
@@ -204,15 +252,28 @@ func (b *BatchedTransport) SendOwned(p []byte) error {
 	if err := b.reserve(int64(len(p))); err != nil {
 		return err
 	}
+	q, large := b.queue, len(p) > b.fastBytes
+	if !large && b.dataWaits() {
+		q = b.fast
+	}
+	if large {
+		b.queuedLarge.Add(1)
+	}
 	select {
 	case <-b.stopCh:
 		b.queuedBytes.Add(-int64(len(p)))
+		if large {
+			b.queuedLarge.Add(-1)
+		}
 		return fmt.Errorf("batched transport is stopped")
-	case b.queue <- p:
+	case q <- p:
 	default:
 		b.queueWaits.Add(1)
-		if err := b.waitForQueue(p); err != nil {
+		if err := b.waitForQueue(p, q); err != nil {
 			b.queuedBytes.Add(-int64(len(p)))
+			if large {
+				b.queuedLarge.Add(-1)
+			}
 			return err
 		}
 	}
@@ -220,8 +281,8 @@ func (b *BatchedTransport) SendOwned(p []byte) error {
 		return fmt.Errorf("batched transport is stopped")
 	}
 	if utils.DebugEnabled() {
-		utils.Debugf("[BATCH] Send: enqueued %d bytes (queue %d/%d)",
-			len(p), len(b.queue), cap(b.queue))
+		utils.Debugf("[BATCH] Send: enqueued %d bytes (queue %d/%d, fast %d/%d)",
+			len(p), len(b.queue), cap(b.queue), len(b.fast), cap(b.fast))
 	}
 	return nil
 }
@@ -269,10 +330,23 @@ func (b *BatchedTransport) noteStuck() {
 	}
 }
 
+// dataWaits reports whether a download's worth of data waits to be carried:
+// large packets in the queue, or what the carrier below still holds. A large
+// packet or two among small ones is not one, and those keep their turn.
+func (b *BatchedTransport) dataWaits() bool {
+	if b.queuedLarge.Load() >= fastBacklogPackets {
+		return true
+	}
+	if w, ok := b.Transport.(Backlogged); ok {
+		return w.Backlog() >= fastBacklogBytes
+	}
+	return false
+}
+
 // waitForQueue queues p once the queue has room. A flow feels backpressure while the carrier is slow or
 // reconnecting, but is not held by one that has taken nothing for stuckAfter: then p is dropped, and so is
 // every later packet at once until the carrier takes a frame again.
-func (b *BatchedTransport) waitForQueue(p []byte) error {
+func (b *BatchedTransport) waitForQueue(p []byte, q chan []byte) error {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -283,7 +357,7 @@ func (b *BatchedTransport) waitForQueue(p []byte) error {
 		select {
 		case <-b.stopCh:
 			return fmt.Errorf("batched transport is stopped")
-		case b.queue <- p:
+		case q <- p:
 			return nil
 		case <-tick.C:
 		}
@@ -327,6 +401,9 @@ func (b *BatchedTransport) reserve(size int64) error {
 // took accounts for a packet leaving the queue.
 func (b *BatchedTransport) took(p []byte) {
 	b.queuedBytes.Add(-int64(len(p)))
+	if len(p) > b.fastBytes {
+		b.queuedLarge.Add(-1)
+	}
 	select {
 	case b.space <- struct{}{}:
 	default:
@@ -389,6 +466,52 @@ func (b *BatchedTransport) Receive(callback func([]byte)) {
 // SendErrors counts Transport.Send failures observed by the batching layer.
 func (b *BatchedTransport) SendErrors() uint64 { return b.sendErrors.Load() }
 
+// batchKinds are what a packet of a batch came from (next): a control frame or
+// a small packet makes the batch urgent, the rest does not.
+const (
+	batchData = iota
+	batchFast
+	batchCtrl
+)
+
+// next takes what waits for the batch being built, in its order: control
+// frames, then small packets, then the data. ok is false when nothing waits;
+// withData false leaves the data where it is.
+func (b *BatchedTransport) next(withData bool) (p []byte, kind int, ok bool) {
+	select {
+	case p = <-b.ctrl:
+		return p, batchCtrl, true
+	default:
+	}
+	select {
+	case p = <-b.fast:
+		b.took(p)
+		return p, batchFast, true
+	default:
+	}
+	if !withData {
+		return nil, batchData, false
+	}
+	select {
+	case p = <-b.queue:
+		b.took(p)
+		return p, batchData, true
+	default:
+	}
+	return nil, batchData, false
+}
+
+// put hands a batch to the carrier; an urgent one ahead of what the carrier
+// has queued (UrgentSender).
+func (b *BatchedTransport) put(encoded []byte, kind int) error {
+	if kind != batchData {
+		if u, ok := b.Transport.(UrgentSender); ok {
+			return u.SendUrgent(encoded)
+		}
+	}
+	return b.Transport.Send(encoded)
+}
+
 func (b *BatchedTransport) recordSendError(err error) {
 	b.sendErrors.Add(1)
 	utils.Debugf("[BATCH] send error (total=%d): %v", b.sendErrors.Load(), err)
@@ -410,50 +533,56 @@ func retryWait(failing time.Duration) time.Duration {
 func (b *BatchedTransport) flushLoop() {
 	utils.Debugf("[BATCH] flushLoop: started")
 	var carry []byte // a packet that did not fit the strict batch being built: it starts the next one
+	var carryKind int
 	for b.running.Load() {
 		var first []byte
+		kind := batchData // what the batch holds at its most urgent
 		if carry != nil {
-			first, carry = carry, nil
+			first, kind, carry, carryKind = carry, carryKind, nil, batchData
 		} else {
-			select {
-			case first = <-b.ctrl: // control frames go ahead of the data
-			default:
+			if p, k, ok := b.next(true); ok {
+				first, kind = p, k
+			} else {
 				select {
 				case <-b.stopCh:
 					utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
 					return
-				case first = <-b.ctrl:
-				case first = <-b.queue:
-					b.took(first)
-					if utils.DebugEnabled() {
-						utils.Debugf("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
-							len(first), len(b.queue), cap(b.queue))
-					}
+				case p := <-b.ctrl:
+					first, kind = p, batchCtrl
+				case p := <-b.fast:
+					b.took(p)
+					first, kind = p, batchFast
+				case p := <-b.queue:
+					b.took(p)
+					first, kind = p, batchData
 				}
+			}
+			if utils.DebugEnabled() {
+				utils.Debugf("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d, fast %d/%d)",
+					len(first), len(b.queue), cap(b.queue), len(b.fast), cap(b.fast))
 			}
 		}
 		batch := [][]byte{first}
 		size := 2 + len(first)
+		// A small packet's batch takes no data with it and is gone at once: it
+		// stays one lane packet for the stripe, which sends it ahead of what it
+		// holds, hands it up at the far end without waiting for a hole, and
+		// carries it on every lane while they lose (see StripedTransport).
+		lone := kind == batchFast
 
 		// Phase 1: absorb everything already queued (burst coalescing). This
 		// alone collapses a window's worth of segments into one message.
 	drainNow:
 		for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
-			var p []byte
-			select {
-			case p = <-b.ctrl:
-			default:
-				select {
-				case p = <-b.queue:
-					b.took(p)
-				default:
-					break drainNow
-				}
-			}
-			if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
-				carry = p
+			p, k, ok := b.next(!lone)
+			if !ok {
 				break drainNow
 			}
+			if (b.strictBatch && size+2+len(p) > b.maxBatchBytes) || (lone && size+2+len(p) > urgentFrameBytes) {
+				carry, carryKind = p, k
+				break drainNow
+			}
+			kind = max(kind, k)
 			batch = append(batch, p)
 			size += 2 + len(p)
 		}
@@ -470,33 +599,44 @@ func (b *BatchedTransport) flushLoop() {
 		// are cheap; one that is rate limited in messages keeps coalescing.
 		idle := b.gate.cheapBytes && len(batch) == 1 &&
 			time.Since(b.lastFlush) > time.Duration(b.lingerMs)*time.Millisecond
-		if !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
+		if !lone && !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
 			timer := time.NewTimer(time.Duration(b.lingerMs) * time.Millisecond)
 		linger:
 			for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
+				p, k, ok := b.next(true)
+				if ok {
+					kind = max(kind, k)
+					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
+						carry, carryKind = p, k
+						break linger
+					}
+					batch = append(batch, p)
+					size += 2 + len(p)
+					continue
+				}
 				select {
 				case <-b.stopCh:
 					timer.Stop()
 					utils.Debugf("[BATCH] flushLoop: stop during linger, exiting")
 					return
-				case p := <-b.ctrl:
-					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
-						carry = p
-						break linger
-					}
-					batch = append(batch, p)
-					size += 2 + len(p)
-				case p := <-b.queue:
+				case p = <-b.ctrl:
+					k = batchCtrl
+				case p = <-b.fast:
 					b.took(p)
-					if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
-						carry = p
-						break linger
-					}
-					batch = append(batch, p)
-					size += 2 + len(p)
+					k = batchFast
+				case p = <-b.queue:
+					b.took(p)
+					k = batchData
 				case <-timer.C:
 					break linger
 				}
+				if b.strictBatch && size+2+len(p) > b.maxBatchBytes {
+					carry, carryKind = p, k
+					break linger
+				}
+				kind = max(kind, k)
+				batch = append(batch, p)
+				size += 2 + len(p)
 			}
 			timer.Stop()
 			if utils.DebugEnabled() {
@@ -521,7 +661,7 @@ func (b *BatchedTransport) flushLoop() {
 			utils.Debugf("[BATCH] flushLoop: batch hexdump:\n%s", hex.Dump(encoded))
 		}
 		for b.running.Load() {
-			if err := b.Transport.Send(encoded); err == nil {
+			if err := b.put(encoded, kind); err == nil {
 				b.failingSince.Store(0)
 				if utils.DebugEnabled() {
 					utils.Debugf("[BATCH] flushLoop: batch sent OK")

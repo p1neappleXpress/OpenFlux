@@ -147,6 +147,7 @@ func stripeOptionsFrom(o *goja.Object) transport.StripeOptions {
 	}
 	opt.DeadAfter = ms("deadAfterMs")
 	opt.NoDups = flag("noDups")
+	opt.NoFEC = !flag("fec") // a script lane loses nothing unless it says it does
 	opt.InitRTO, opt.MinRTO, opt.MaxRTO = ms("initRtoMs"), ms("minRtoMs"), ms("maxRtoMs")
 	opt.HoleDeadline = ms("holeDeadlineMs")
 	opt.AckInterval = ms("ackIntervalMs")

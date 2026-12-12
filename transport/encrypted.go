@@ -447,7 +447,22 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return aead, nil
 }
 
-func (e *EncryptedTransport) Send(data []byte) error {
+func (e *EncryptedTransport) Send(data []byte) error { return e.send(data, false) }
+
+// Backlog is how much of what was handed to this transport the carrier below
+// still holds (Backlogged).
+func (e *EncryptedTransport) Backlog() int {
+	if w, ok := e.Transport.(Backlogged); ok {
+		return w.Backlog()
+	}
+	return 0
+}
+
+// SendUrgent is Send for a frame the carrier takes ahead of the ones it has
+// queued (UrgentSender); a carrier without it gets an ordinary Send.
+func (e *EncryptedTransport) SendUrgent(data []byte) error { return e.send(data, true) }
+
+func (e *EncryptedTransport) send(data []byte, urgent bool) error {
 	r := e.ring
 	keys := r.sendKeys()
 	// The record is built in one buffer: header, nonce, then the sealed data.
@@ -492,9 +507,16 @@ func (e *EncryptedTransport) Send(data []byte) error {
 	}
 
 	var err error
-	if headroom {
+	switch {
+	case headroom:
 		err = hs.SendWithHeadroom(packet)
-	} else {
+	case urgent:
+		if u, ok := e.Transport.(UrgentSender); ok {
+			err = u.SendUrgent(packet)
+		} else {
+			err = e.Transport.Send(packet)
+		}
+	default:
 		err = e.Transport.Send(packet)
 	}
 	if err != nil {

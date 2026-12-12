@@ -34,7 +34,8 @@ type laneState struct {
 	started              bool
 	sent, lost           uint64 // this second, for the stats
 	loss                 float64
-	unanswered           int // pieces sent since the last delivery
+	lossAt               time.Time // when loss was last set
+	unanswered           int       // pieces sent since the last delivery
 	deliveredAt, probeAt time.Time
 	statAt               time.Time
 
@@ -270,7 +271,7 @@ func (l *laneState) tick(now time.Time) {
 	}
 	if now.Sub(l.statAt) >= time.Second {
 		if l.sent >= 20 {
-			l.loss = float64(l.lost) / float64(l.sent)
+			l.loss, l.lossAt = float64(l.lost)/float64(l.sent), now
 		}
 		l.sent, l.lost, l.statAt = 0, 0, now
 	}

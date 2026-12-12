@@ -37,6 +37,7 @@ var groupStripe = transport.StripeOptions{
 	PieceBytes:   32 << 10,
 	DeadAfter:    12 * time.Second,
 	NoDups:       true,
+	NoFEC:        true,
 	InitRTO:      3 * time.Second,
 	MinRTO:       2 * time.Second,
 	MaxRTO:       15 * time.Second,

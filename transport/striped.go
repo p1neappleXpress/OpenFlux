@@ -79,6 +79,11 @@ type StripedTransport struct {
 
 	healthDeadline time.Duration
 	allDeadSince   time.Time
+
+	// fecOn: this side makes lost pieces out of parity (striped_fec.go) and
+	// keeps what it needs for that; fec is its decoder.
+	fecOn bool
+	fec   *fecDecoder
 }
 
 const maxStripeLanes = 64
@@ -134,6 +139,10 @@ const (
 const (
 	pieceCont = 1 // continues the previous piece
 	pieceMore = 2 // another piece follows
+	// pieceFast marks a piece that is a whole frame sent ahead of the queue
+	// (SendUrgent): the receiver hands it up at once, not when the holes
+	// before it close. A receiver of a build without it ignores the bit.
+	pieceFast = 16
 )
 
 func envIntOr(name string, def int) int {
@@ -213,6 +222,9 @@ type StripeOptions struct {
 	// NoDups turns off the spare-room copies of overdue pieces: a lane that
 	// does not lose packets only wastes its turn on them.
 	NoDups bool
+	// NoFEC turns off parity (striped_fec.go): a lane that loses nothing has
+	// no use for it. On by default - the lanes over an SFU lose.
+	NoFEC bool
 	// InitRTO, MinRTO, MaxRTO bound the retransmission timeout for a carrier
 	// whose lanes answer in seconds (a throttled chat): the defaults (500 ms
 	// until measured, at most 2 s) resend every piece before its ack can
@@ -250,6 +262,7 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 	s.snd.mu.Lock()
 	defer s.snd.mu.Unlock()
 	s.snd.pieceBytes, s.snd.noDups = o.PieceBytes, o.NoDups
+	s.snd.fecOn = !o.NoFEC && fecEnv && fecFits(o.PieceBytes)
 	s.snd.rtoInit, s.snd.rtoMin, s.snd.rtoMax = o.InitRTO, o.MinRTO, o.MaxRTO
 	s.snd.codelTarget, s.snd.codelInterval = o.CodelTarget, o.CodelInterval
 	for i := range s.snd.lane {
@@ -264,6 +277,10 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 	}
 	for i := range s.snd.lane {
 		s.snd.lane[i].winOn = on
+	}
+	s.fecOn = s.snd.fecOn
+	if s.ro != nil {
+		s.ro.fec = s.fecOn
 	}
 	if o.AckInterval > 0 && os.Getenv("STRIPE_ACK_MS") == "" {
 		s.ackEvery = o.AckInterval
@@ -302,7 +319,11 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 	s := &StripedTransport{lanes: lanes, readyAt: make([]time.Time, len(lanes)), src: src,
 		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{})}
 	s.snd.init()
+	s.snd.fecOn = fecEnv && fecFits(0)
+	s.fecOn = s.snd.fecOn
+	s.fec = newFECDecoder()
 	s.ro = newReorderBuffer(s.deliverPiece, s.done)
+	s.ro.fec = fecEnv
 	if src != nil {
 		src.SetGrowHook(func() { go s.addLane("peer lane appeared") })
 	}
@@ -451,20 +472,40 @@ func (s *StripedTransport) Stop() error {
 
 // Send queues a frame for the lanes. It never blocks: a full queue drops, and
 // TCP above sees an ordinary loss.
-func (s *StripedTransport) Send(data []byte) error {
+func (s *StripedTransport) Send(data []byte) error { return s.send(data, false) }
+
+// SendUrgent queues a frame ahead of the frames waiting in the queue
+// (UrgentSender): a small packet a person waits for behind no download. A
+// frame already being cut into pieces is finished first - the receiver puts
+// a frame together from its pieces in a row - and so is it with the lanes.
+func (s *StripedTransport) SendUrgent(data []byte) error { return s.send(data, true) }
+
+func (s *StripedTransport) send(data []byte, urgent bool) error {
 	if !s.IsConnected() {
 		return fmt.Errorf("striped: no connected lane")
 	}
 	if len(data) == 0 {
 		return nil
 	}
-	if !s.snd.enqueue(data) {
+	queued := s.snd.enqueue
+	if urgent {
+		queued = s.snd.enqueueUrgent
+	}
+	if !queued(data) {
 		s.dropped.Add(1)
 		return nil
 	}
 	s.accepted.Add(uint64(len(data)))
 	s.wakePumps()
 	return nil
+}
+
+// Backlog is how many bytes of frames still wait in the send queue (Backlogged).
+func (s *StripedTransport) Backlog() int {
+	q := &s.snd
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.queueBytes
 }
 
 // eligible reports whether lane i may carry stripe traffic now: connected,
@@ -553,7 +594,16 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 		if lane >= 0 && lane < maxStripeLanes {
 			s.laneRecv[lane].Add(1)
 		}
+		if s.fecOn {
+			s.fec.keepPiece(binary.BigEndian.Uint32(b[1:5]), b[stripeHeader:], s.ro.pushRecovered)
+		}
 		s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:])
+		return
+	}
+	if len(b) > parityHeader && b[0] == stripeParityMagic {
+		if s.fecOn {
+			s.fec.takeParity(b, s.ro.pushRecovered)
+		}
 		return
 	}
 	if len(b) >= ackHeader && b[0] == stripeAckMagic {
@@ -595,6 +645,9 @@ func (s *StripedTransport) ackLoop() {
 		case <-s.done:
 			return
 		case now := <-t.C:
+			if s.fecOn {
+				s.fec.tick(s.ro.pushRecovered, now)
+			}
 			gen, holes, ok := s.ro.ackState()
 			if !ok || (gen == lastGen && (!holes || now.Sub(lastAt) < 4*s.ackPeriod())) {
 				continue
@@ -739,10 +792,10 @@ func (s *StripedTransport) statsLoop() {
 		}
 		utils.Packetf("[STRIPE] per-lane %s | arrival gaps 1:%d 2-3:%d 4-7:%d 8-15:%d 16-31:%d 32-63:%d 64-127:%d 128+:%d",
 			strings.Join(per, " "), gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], gaps[5], gaps[6], gaps[7])
-		utils.Packetf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | uplinkLoss=%.1f%%",
+		utils.Packetf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | uplinkLoss=%.1f%% | parity=%d recovered=%d peer=%v fast=%d/%d",
 			nw, up, len(lanes), d, sk, late, buffered, s.ackSent.Load(),
 			ss.pieces, ss.rtx, ss.rtxTimeout, ss.dups, ss.gaveUp, ss.inflight, ss.queueBytes/1024, ss.queueDelay.Milliseconds(), ss.codelDrops, s.dropped.Load(), s.ackRecv.Load(),
-			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), loss*100)
+			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), loss*100, ss.parity, s.fec.made(), s.snd.fecKnownPeer(), ss.fast, ss.fastCopies)
 	}
 }
 
@@ -884,9 +937,21 @@ type sender struct {
 	mu sync.Mutex
 
 	queue      []queuedFrame // new frames, oldest first
-	queueBytes int
-	cur        []byte // the rest of the frame being cut into pieces
+	fast       []queuedFrame // those that go ahead of queue (enqueueUrgent)
+	queueBytes int           // both queues
+	cur        []byte        // the rest of the frame being cut into pieces
 	curStarted bool
+	curFast    bool // cur came from fast
+
+	fastSent uint64 // pieces of urgent frames
+
+	fastCopies uint64    // copies of those pieces on the other lanes (fastAgain)
+	fastLostAt time.Time // one was found lost: the others are copied for a while
+	fastTok    float64   // small packets that may be copied, fastPerSecond a second
+	fastTokAt  time.Time
+	// fastWarmUntil is while a flow that follows a pause is still in the SFU's worst seconds.
+	lastPieceAt   time.Time
+	fastWarmUntil time.Time
 
 	codelFirstAbove time.Time
 	codelDropping   bool
@@ -926,6 +991,16 @@ type sender struct {
 	pieceBytes int
 	noDups     bool
 
+	// Parity (striped_fec.go). fecOn: this side puts it out; fecPeer: an ack
+	// said the receiver makes pieces out of it, and until then none goes.
+	// fec is the group being made, fecQ parity waiting for a lane, fecMade
+	// how many were made.
+	fec     fecGroup
+	fecQ    []parityFrame
+	fecOn   bool
+	fecPeer bool
+	fecMade uint64
+
 	rtoInit, rtoMin, rtoMax time.Duration // 0: the defaults
 	codelTarget             time.Duration // 0: codelTarget
 	codelInterval           time.Duration // 0: codelInterval
@@ -934,10 +1009,14 @@ type sender struct {
 
 // piece is the most one piece carries on this stripe.
 func (q *sender) piece() int {
-	if q.pieceBytes > 0 {
-		return q.pieceBytes
+	p := q.pieceBytes
+	if p == 0 {
+		p = stripePieceBytes
 	}
-	return stripePieceBytes
+	if q.fecOn {
+		p = min(p, fecPieceBytes) // room in a lane packet for the parity's lengths
+	}
+	return p
 }
 
 type queuedFrame struct {
@@ -959,6 +1038,16 @@ type txEntry struct {
 	at      time.Time
 	born    time.Time // when it first left
 	tries   uint8
+	fec     bool // the far end made it out of parity (its ack said so)
+
+	// A whole small frame sent ahead of the queue (flag pieceFast) is carried
+	// by every lane while they lose (fastAgain): sentMask are the lanes that
+	// carried it in the round going, rounds how many rounds went by.
+	fast     bool
+	sentMask uint64
+	rounds   uint8
+	lastCopy time.Time
+	rep      bool // its first copy was paid for out of fastPerSecond
 }
 
 // txRingSize bounds the pieces in flight (about 2 s at 11 full lanes).
@@ -985,6 +1074,19 @@ func (q *sender) enqueue(b []byte) bool {
 	return true
 }
 
+// enqueueUrgent adds a frame to go ahead of the send queue; false if the queue is full.
+func (q *sender) enqueueUrgent(b []byte) bool {
+	cp := append([]byte(nil), b...)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.queueBytes+len(cp) > sendQueueLimit {
+		return false
+	}
+	q.fast = append(q.fast, queuedFrame{b: cp, at: time.Now()})
+	q.queueBytes += len(cp)
+	return true
+}
+
 // setAck replaces the ack waiting to go out: acks are cumulative, only the
 // newest one matters.
 func (q *sender) setAck(b []byte) {
@@ -1001,6 +1103,11 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	if q.ack != nil {
 		out = append(out, q.ack)
 		q.ack = nil
+	}
+	fec := q.fecOn && q.fecPeer
+	par := 0 // parity pieces in out, which the lane's figures do not count
+	if fec {
+		q.fecFlush(now)
 	}
 	ls := &q.lane[i]
 	if allowed := ls.allow(now); max-len(out) > allowed {
@@ -1031,6 +1138,16 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 		max = len(out) + 1 // one new piece: if it arrives, the lane is back
 	}
 	start := len(out)
+	if fec && !dead {
+		out, par = q.fecTake(i, max, now, out)
+	}
+	copies := 0
+	if !dead && len(out) < max {
+		// Small packets in flight, on this lane too while the lanes lose: before the data.
+		n := len(out)
+		out = q.fastAgain(i, max, now, out)
+		copies = len(out) - n
+	}
 	if !dead && len(q.rtxQ) > 0 {
 		// Resend on another lane than the one that lost it when there is
 		// one: losses come in bursts, and the lane may still be in one.
@@ -1057,6 +1174,9 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 				utils.Debugf("[STRIPE] seq %d: 4th send, now on lane %d (was lane %d, %s ago)", sq, i, e.lane, now.Sub(e.at).Round(time.Millisecond))
 			}
 			q.stamp(e, i, now)
+			if e.fast {
+				e.rounds, e.sentMask = 1, 1<<i // the other lanes carry it again from this send
+			}
 			q.rtx++
 			out = append(out, e.buf)
 		}
@@ -1077,10 +1197,30 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 		binary.BigEndian.PutUint32(buf[5:9], q.low)
 		copy(buf[stripeHeader:], p)
 		e := &q.ring[q.seq%txRingSize]
-		*e = txEntry{seq: q.seq, buf: buf, ok: true, tries: 1, born: now}
+		*e = txEntry{seq: q.seq, buf: buf, ok: true, tries: 1, born: now, sentMask: 1 << i, lastCopy: now}
+		if buf[stripeHeader]&pieceFast != 0 {
+			e.fast, e.rounds = true, 1
+		}
 		q.stamp(e, i, now)
 		q.pieces++
+		if now.Sub(q.lastPieceAt) > paceIdle {
+			q.fastWarmUntil = now.Add(fastWarm) // traffic after a pause: the SFU ramps, and drops the most
+		}
+		q.lastPieceAt = now
+		if q.curFast {
+			q.fastSent++
+		}
 		out = append(out, buf)
+		if fec {
+			q.fecAdd(buf, i, now)
+		}
+	}
+	if fec && len(out) < max {
+		// A group closed by the pieces just pulled: its parity follows them
+		// at once where the tick has room.
+		var n int
+		out, n = q.fecTake(i, max, now, out)
+		par += n
 	}
 	if len(out) < max && !dead && dupOn && !q.noDups {
 		out = q.duplicates(i, max, now, out)
@@ -1088,6 +1228,118 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	// Held back: everything the tick allowed went out - by the pace or, at
 	// the ceiling, by the lane's clock.
 	ls.sentN(len(out)-start, len(out) >= max, now)
+	if copies > 0 {
+		// Copies of small packets are never found lost: left in the lane's
+		// figures they would water its loss down.
+		ls.sent -= uint64(copies)
+		ls.wSent -= copies
+		ls.unanswered -= copies
+	}
+	if par > 0 {
+		// Parity is never found lost: left in the lane's figures it would
+		// water its loss down.
+		ls.sent -= uint64(par)
+		ls.wSent -= par
+	}
+	return out
+}
+
+const (
+	// fastLoss is a lane's loss above which a small packet in flight goes out on every lane; the
+	// SFU drops half of what a lane carries in its first seconds, and next to nothing once warmed up.
+	fastLoss = 0.25
+	// fastLossMemory is how long after a small packet was found lost the others keep being copied.
+	fastLossMemory = 3 * time.Second
+	// fastWarm is how long after a pause of paceIdle (the SFU's ramp follows one) small packets are
+	// copied whatever the lanes say: they have lost nothing yet as far as they know.
+	fastWarm = 3 * time.Second
+	// A small packet not acked is carried by every lane again after a round trip's half (40-80 ms),
+	// fastMaxRounds rounds at most; the timeout takes over from there.
+	fastMaxRounds = 4
+	fastStepMin   = 40 * time.Millisecond
+	fastStepMax   = 80 * time.Millisecond
+	// fastPerSecond small packets a second are copied at all: the ACKs of a download are small
+	// packets too, and a stream of them is not sent three times over.
+	fastPerSecond = 24.0
+	// fastScan is how far back from the newest piece a lane looks for small packets in flight.
+	fastScan = 256
+)
+
+// fastStep is how long a round of copies may take to come back before the next goes out.
+func (q *sender) fastStep() time.Duration {
+	d := q.srtt / 2
+	if d < fastStepMin {
+		d = fastStepMin
+	}
+	if d > fastStepMax {
+		d = fastStepMax
+	}
+	return d
+}
+
+// fastLossy reports whether the lanes are losing enough for a small packet to
+// go out on every lane: a lane that reports it, or one that lost a small packet
+// these last seconds.
+func (q *sender) fastLossy(now time.Time) bool {
+	if now.Sub(q.fastLostAt) < fastLossMemory || now.Before(q.fastWarmUntil) {
+		return true
+	}
+	for i := range q.lane {
+		if l := &q.lane[i]; l.started && !l.lossAt.IsZero() && now.Sub(l.lossAt) <= 2*time.Second && l.loss > fastLoss {
+			return true
+		}
+	}
+	return false
+}
+
+// fastTokens is what is left of this second's copies (fastPerSecond).
+func (q *sender) fastTokens(now time.Time) float64 {
+	if q.fastTokAt.IsZero() {
+		q.fastTok, q.fastTokAt = fastPerSecond, now // it starts full
+	}
+	q.fastTok = math.Min(fastPerSecond, q.fastTok+fastPerSecond*now.Sub(q.fastTokAt).Seconds())
+	q.fastTokAt = now
+	return q.fastTok
+}
+
+// fastAgain sends lane i's copy of the small packets in flight: whole frames sent ahead of the
+// queue (SendUrgent). One lane loses half of what it carries in the SFU's first seconds, and a
+// piece a person waits for was sent again only by the timeout, half a second or more later. So
+// every lane carries it, and after fastStep without its ack, once more, fastMaxRounds rounds at
+// most; a few lane packets a second against pings of a second. The first copy of a packet is
+// paid for out of fastPerSecond.
+func (q *sender) fastAgain(i, max int, now time.Time, out [][]byte) [][]byte {
+	if len(out) >= max || !q.fastLossy(now) {
+		return out
+	}
+	tok := q.fastTokens(now)
+	for n, x := 0, q.seq+1; seqBefore(q.low, x) && len(out) < max && n < fastScan; n++ {
+		x--
+		e := &q.ring[x%txRingSize]
+		if !e.ok || e.seq != x || !e.fast || e.queued {
+			continue
+		}
+		if e.sentMask&(1<<i) != 0 {
+			if e.rounds >= fastMaxRounds || now.Sub(e.at) < q.fastStep() {
+				continue // this lane carried it in the round going; the next is not due yet
+			}
+			e.sentMask, e.at = 0, now // a new round: every lane carries it once more
+			e.rounds++
+		}
+		if !e.rep {
+			if tok < 1 {
+				continue
+			}
+			tok--
+			e.rep = true
+		}
+		e.sentMask |= 1 << i
+		e.lastCopy = now
+		q.fastCopies++
+		q.dupSent++
+		out = append(out, e.buf)
+	}
+	q.fastTok = tok
 	return out
 }
 
@@ -1102,6 +1354,12 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 func (q *sender) duplicates(i, max int, now time.Time, out [][]byte) [][]byte {
 	if q.srtt == 0 {
 		return out // no round trip known yet: nothing is overdue
+	}
+	if q.lane[i].lossAvg > paceGrowLoss {
+		// A lane that is losing has no spare room: what it sends over what
+		// the SFU passes is dropped, and a copy dropped has cost a piece
+		// of data its turn.
+		return out
 	}
 	overdue := q.srtt * 5 / 4
 	if overdue < 40*time.Millisecond {
@@ -1187,11 +1445,11 @@ func (q *sender) laneInflight(i int) int {
 // nextPiece cuts the next piece ([flag][bytes]) off the queue.
 func (q *sender) nextPiece(now time.Time) []byte {
 	if q.cur == nil {
-		f, ok := q.dequeue(now)
+		f, fast, ok := q.dequeue(now)
 		if !ok {
 			return nil
 		}
-		q.cur, q.curStarted = f, false
+		q.cur, q.curStarted, q.curFast = f, false, fast
 	}
 	n := len(q.cur)
 	if n > q.piece() {
@@ -1203,6 +1461,8 @@ func (q *sender) nextPiece(now time.Time) []byte {
 	}
 	if n < len(q.cur) {
 		flag |= pieceMore
+	} else if q.curFast {
+		flag |= pieceFast // the whole frame, in one piece
 	}
 	p := make([]byte, 1+n)
 	p[0] = flag
@@ -1214,9 +1474,19 @@ func (q *sender) nextPiece(now time.Time) []byte {
 	return p
 }
 
-// dequeue takes the oldest frame, dropping at the head as CoDel (RFC 8289)
-// says when frames have waited too long for too long.
-func (q *sender) dequeue(now time.Time) ([]byte, bool) {
+// dequeue takes the frame that goes next: one of the fast ones (they left
+// the batcher ahead of its data) before any other. Else the oldest, dropping
+// at the head as CoDel (RFC 8289) says when frames have waited too long for
+// too long. A fast frame is gone before it could stand in a queue; CoDel is
+// left to the data.
+func (q *sender) dequeue(now time.Time) (b []byte, fast, ok bool) {
+	if len(q.fast) > 0 {
+		f := q.fast[0]
+		q.fast[0] = queuedFrame{}
+		q.fast = q.fast[1:]
+		q.queueBytes -= len(f.b)
+		return f.b, true, true
+	}
 	for len(q.queue) > 0 {
 		f := q.queue[0]
 		q.queue[0] = queuedFrame{}
@@ -1226,11 +1496,11 @@ func (q *sender) dequeue(now time.Time) ([]byte, bool) {
 			q.codelDrops++
 			continue
 		}
-		return f.b, true
+		return f.b, false, true
 	}
 	q.codelFirstAbove = time.Time{}
 	q.codelDropping = false
-	return nil, false
+	return nil, false, false
 }
 
 func (q *sender) codelShouldDrop(sojourn time.Duration, now time.Time) bool {
@@ -1290,6 +1560,23 @@ func (q *sender) onAck(b []byte, now time.Time) bool {
 	if d := int64(int32(hi - q.low)); d < -txRingSize-1 || d >= inflight {
 		return false
 	}
+	// The trailer, if the receiver sends one (ackFrame): it makes lost pieces
+	// out of parity, and names the pieces it made out since the last ack.
+	if t := ackHeader + 6*n; len(b) >= t+3 && b[t] == stripeFecAckMagic {
+		q.fecPeer = b[t+1]&fecAckParity != 0
+		for r := 0; r < int(b[t+2]); r++ {
+			at := t + 3 + 6*r
+			if len(b) < at+6 {
+				break
+			}
+			sq := binary.BigEndian.Uint32(b[at:])
+			for end := sq + uint32(binary.BigEndian.Uint16(b[at+4:])); sq < end; sq++ {
+				if e := &q.ring[sq%txRingSize]; e.ok && e.seq == sq {
+					e.fec = true
+				}
+			}
+		}
+	}
 	var sample time.Duration
 	acked := func(sq uint32) {
 		e := &q.ring[sq%txRingSize]
@@ -1299,6 +1586,29 @@ func (q *sender) onAck(b []byte, now time.Time) bool {
 		e.ok, e.buf = false, nil
 		q.land(e)
 		q.delivered++
+		if e.fec {
+			// Made out at the far end from parity: delivered, and lost on the
+			// wire all the same - the lane's figures keep that.
+			q.lane[e.lane].lostOne()
+			return
+		}
+		if e.fast && e.lastCopy.After(e.born) {
+			// The other lanes carried it too before its ack (fastAgain). Which
+			// of them got it through is not known: each is alive, none is
+			// measured for loss, and the round trip is the first round's only -
+			// its copies left with the original.
+			for j := range q.lane {
+				if q.lane[j].started && e.sentMask&(1<<j) != 0 {
+					q.lane[j].got(now)
+				}
+			}
+			if e.tries == 1 && e.rounds == 1 {
+				if d := now.Sub(e.at); sample == 0 || d < sample {
+					sample = d
+				}
+			}
+			return
+		}
 		d := now.Sub(e.at)
 		// Which copy came in is unknown when there were several: a resent
 		// piece acked sooner than a round trip after the resend came in on
@@ -1429,6 +1739,9 @@ func (q *sender) detectLocked(now time.Time) bool {
 			q.rtxTime++
 		}
 		q.lane[e.lane].lostOne()
+		if e.fast {
+			q.fastLostAt = now // the lanes lose small packets too: copy the next ones
+		}
 		e.queued = true
 		q.rtxQ = append(q.rtxQ, x)
 		added = true
@@ -1506,20 +1819,20 @@ func (q *sender) backlogged() bool {
 const busyDelay = 30 * time.Millisecond
 
 type senderStats struct {
-	pieces, rtx, rtxTimeout, codelDrops, dups, gaveUp uint64
-	inflight, queueBytes                              int
-	queueDelay, srtt, rto                             time.Duration
-	laneLoss, laneRate                                [maxStripeLanes]float64
-	laneDead                                          [maxStripeLanes]bool
-	laneWin                                           [maxStripeLanes]float64
-	laneFlight                                        [maxStripeLanes]int
-	laneRTT                                           [maxStripeLanes]time.Duration
+	pieces, rtx, rtxTimeout, codelDrops, dups, gaveUp, parity, fast, fastCopies uint64
+	inflight, queueBytes                                                        int
+	queueDelay, srtt, rto                                                       time.Duration
+	laneLoss, laneRate                                                          [maxStripeLanes]float64
+	laneDead                                                                    [maxStripeLanes]bool
+	laneWin                                                                     [maxStripeLanes]float64
+	laneFlight                                                                  [maxStripeLanes]int
+	laneRTT                                                                     [maxStripeLanes]time.Duration
 }
 
 func (q *sender) snapshot() senderStats {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	st := senderStats{pieces: q.pieces, rtx: q.rtx, rtxTimeout: q.rtxTime, codelDrops: q.codelDrops, dups: q.dupSent, gaveUp: q.gaveUp,
+	st := senderStats{pieces: q.pieces, rtx: q.rtx, rtxTimeout: q.rtxTime, codelDrops: q.codelDrops, dups: q.dupSent, gaveUp: q.gaveUp, parity: q.fecMade, fast: q.fastSent, fastCopies: q.fastCopies,
 		inflight: int(q.seq + 1 - q.low), queueBytes: q.queueBytes, srtt: q.srtt, rto: q.rto()}
 	for i := range q.lane {
 		st.laneLoss[i], st.laneRate[i], st.laneDead[i] = q.lane[i].loss, q.lane[i].rate, q.lane[i].dead(time.Now())
@@ -1546,6 +1859,8 @@ type reorderBuffer struct {
 	out     chan reorderOut
 	done    <-chan struct{} // closed when the stripe stops: the delivery goroutine ends and a full out no longer blocks
 	gapNext bool
+	fec     bool     // this receiver makes pieces out of parity: its acks say so (striped_fec.go)
+	fecRec  []uint32 // the pieces it made out, for the next ack to name
 
 	delivered, skipped, late uint64
 	gaps                     [8]uint64 // runs of seqs jumped over on arrival: 1, 2-3, 4-7, ... 128+
@@ -1556,6 +1871,8 @@ type reorderSlot struct {
 	data []byte
 	at   time.Time
 	ok   bool
+	fec  bool // made out of parity, not received
+	fed  bool // handed up the moment it came (pieceFast): not again when its turn comes
 }
 
 const reorderWindow = txRingSize
@@ -1586,7 +1903,14 @@ func newReorderBuffer(deliver func([]byte, bool), done <-chan struct{}) *reorder
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
 // push files piece seq; low is the sender's lowest unacknowledged seq.
-func (r *reorderBuffer) push(seq, low uint32, data []byte) {
+func (r *reorderBuffer) push(seq, low uint32, data []byte) { r.file(seq, low, data, false) }
+
+// pushRecovered is push for a piece made out of parity (striped_fec.go). It
+// counts as arrived as far as the sender's ack is concerned, and the ack
+// names it as made out, so that the sender counts it lost on the wire.
+func (r *reorderBuffer) pushRecovered(seq, low uint32, data []byte) { r.file(seq, low, data, true) }
+
+func (r *reorderBuffer) file(seq, low uint32, data []byte, fec bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -1612,8 +1936,23 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 	if sl.ok && sl.seq == seq {
 		return // duplicate
 	}
-	*sl = reorderSlot{seq: seq, data: data, at: now, ok: true}
+	*sl = reorderSlot{seq: seq, data: data, at: now, ok: true, fec: fec}
+	if fec && len(r.fecRec) < 8192 {
+		r.fecRec = append(r.fecRec, seq)
+	}
 	r.count++
+	if data[0]&pieceFast != 0 && data[0]&(pieceCont|pieceMore) == 0 {
+		// A whole frame the sender put ahead of its queue (SendUrgent), and it
+		// waits for no hole here either: the tunnel carries IP packets, which
+		// need no order between them. It stays filed for its seq - the ack
+		// reports it, parity is made with it - and is not handed up twice.
+		sl.fed = true
+		r.delivered++
+		select {
+		case r.out <- reorderOut{b: data}:
+		case <-r.done:
+		}
+	}
 	if seqBefore(r.hi, seq) {
 		if g := seq - r.hi - 1; g > 0 {
 			b := 0
@@ -1654,9 +1993,13 @@ func (r *reorderBuffer) drainLocked() {
 			return
 		}
 		b := sl.data
+		fed := sl.fed
 		*sl = reorderSlot{}
 		r.count--
 		r.next++
+		if fed {
+			continue // handed up when it arrived
+		}
 		r.delivered++
 		select {
 		case r.out <- reorderOut{b: b, gap: r.gapNext}:
@@ -1753,6 +2096,23 @@ func (r *reorderBuffer) ackFrame() []byte {
 	}
 	binary.BigEndian.PutUint32(b[5:9], hi)
 	b[9] = byte(n)
+	if r.fec {
+		// The trailer (striped_fec.go): this receiver makes pieces out of
+		// parity, and names those it made out since the last ack.
+		t := []byte{stripeFecAckMagic, fecAckParity, 0}
+		for i := 0; i < len(r.fecRec) && t[2] < 255; {
+			j := i + 1
+			for j < len(r.fecRec) && r.fecRec[j] == r.fecRec[j-1]+1 && j-i < 65535 {
+				j++
+			}
+			t = binary.BigEndian.AppendUint32(t, r.fecRec[i])
+			t = binary.BigEndian.AppendUint16(t, uint16(j-i))
+			t[2]++
+			i = j
+		}
+		b = append(b, t...)
+	}
+	r.fecRec = r.fecRec[:0]
 	return b
 }
 
