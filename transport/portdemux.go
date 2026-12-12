@@ -63,6 +63,14 @@ func (d *PortDemux) CarrierMTU() int {
 	return DefaultCarrierMTU
 }
 
+// InflightBytes forwards the window hint of the transport underneath, when it gives one.
+func (d *PortDemux) InflightBytes() int {
+	if w, ok := d.Transport.(WindowHinter); ok {
+		return w.InflightBytes()
+	}
+	return 0
+}
+
 // Side returns a Transport for the side stack: it sends through the inner
 // transport and receives only the reserved-port traffic.
 func (d *PortDemux) Side() Transport { return sideEnd{d} }

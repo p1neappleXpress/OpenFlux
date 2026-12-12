@@ -65,6 +65,7 @@ type TCPTunnel struct {
 	packetCount atomic.Uint64
 	stopOnce    sync.Once
 	cc          string // the congestion control new connections use
+	inflight    int    // the window hint the TCP buffers were last sized to (tunnelInflight)
 	ptbMu       sync.Mutex
 	ptbLast     map[[12]byte]time.Time // the last ICMP fragmentation-needed per flow
 	stopCh      chan struct{}
@@ -98,7 +99,24 @@ var tcpMinRTO = func() time.Duration {
 
 // TuneTCP sets the tunnel TCP's buffers, retransmission timeout floor and loss
 // detection.
-func TuneTCP(s *stack.Stack) {
+func TuneTCP(s *stack.Stack) { tuneTCP(s, 0) }
+
+// TuneTCPWindow is TuneTCP with the buffers sized to a slow carrier. inflight
+// is what the carrier can have in flight (transport.WindowHinter); 0 keeps
+// the usual buffers. The tunnel's TCP then advertises a window of inflight
+// and keeps at most twice that sent and unacknowledged, so the queue in
+// front of the carrier lasts a round trip or two of it instead of a
+// thousand. It reaches the connections opened from now on - and is never
+// taken back: see watchMTU for what a smaller range does to a connection
+// that is sending.
+func TuneTCPWindow(s *stack.Stack, inflight int) { tuneTCP(s, inflight) }
+
+// tcpInflightFloor is the smallest window hint acted on: gVisor gives no
+// connection less than 4 KB of receive buffer, so with less than half of it
+// the window would not be what the carrier asked for.
+const tcpInflightFloor = 2 * 1024
+
+func tuneTCP(s *stack.Stack, inflight int) {
 	minRTO := tcpip.TCPMinRTOOption(tcpMinRTO)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
 		utils.Debugf("[TUNNEL] set min RTO: %v", err)
@@ -117,10 +135,19 @@ func TuneTCP(s *stack.Stack) {
 		}
 	}
 	rcv := tcpip.TCPReceiveBufferSizeRangeOption{Min: TCPBufMin, Default: TCPBufDefault, Max: TCPBufMax}
+	snd := tcpip.TCPSendBufferSizeRangeOption{Min: TCPBufMin, Default: TCPBufDefault, Max: TCPBufMax}
+	if inflight >= tcpInflightFloor {
+		// gVisor offers the peer half of what is free in the receive buffer,
+		// so the buffer is twice the window wanted, and a range of one value
+		// is as far as its auto-tuning can grow. The send buffer holds what
+		// is sent and not yet acknowledged too, which bounds what a far end's
+		// larger window lets the sender put in flight.
+		rcv = tcpip.TCPReceiveBufferSizeRangeOption{Min: 2 * inflight, Default: 2 * inflight, Max: 2 * inflight}
+		snd = tcpip.TCPSendBufferSizeRangeOption{Min: inflight, Default: inflight, Max: 2 * inflight}
+	}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcv); err != nil {
 		utils.Debugf("[TUNNEL] set recv buffer: %v", err)
 	}
-	snd := tcpip.TCPSendBufferSizeRangeOption{Min: TCPBufMin, Default: TCPBufDefault, Max: TCPBufMax}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &snd); err != nil {
 		utils.Debugf("[TUNNEL] set send buffer: %v", err)
 	}
@@ -145,7 +172,8 @@ func NewTCPTunnelMode(trans transport.Transport, isExitNode bool, mode ExitMode)
 		TransportProtocols: []stack.TransportProtocolFactory{tcpProtocol(), udp.NewProtocol},
 	})
 
-	TuneTCP(t.gvisorStack)
+	TuneTCPWindow(t.gvisorStack, tunnelInflight(trans))
+	t.inflight = tunnelInflight(trans)
 
 	// Detect loss only by duplicate ACKs and the RTO, without RACK-TLP. The
 	// document relay delivers every message in order but sometimes holds them
@@ -533,9 +561,30 @@ func tunnelMTU(trans transport.Transport) int {
 	return max(min(mtu, 65000), transport.MinCarrierMTU)
 }
 
+// tunnelInflight is the window hint of the carriers (transport.WindowHinter;
+// 0 when they give none). OPENFLUX_TCP_WINDOW forces one, to try a size on a
+// carrier that declares nothing.
+func tunnelInflight(trans transport.Transport) int {
+	if n, err := strconv.Atoi(os.Getenv("OPENFLUX_TCP_WINDOW")); err == nil && n >= 0 {
+		return n
+	}
+	if w, ok := trans.(transport.WindowHinter); ok {
+		return w.InflightBytes()
+	}
+	return 0
+}
+
 // watchMTU follows the carrier set: a carrier added later that cannot take
 // large packets lowers the MTU for the connections opened from then on, and
-// the peer's limit becomes known once the handshake is done.
+// the peer's limit becomes known once the handshake is done. A slow carrier's
+// window hint is only ever raised: gVisor sizes a live connection's buffers
+// by the range in force when it next looks - the send buffer when an ack
+// opens room, the receive buffer when it tunes itself - so a range made
+// smaller under a connection that is sending changes that connection too,
+// and one that was sending through a 512 KB window stopped for good the
+// moment the range went down to 253 KB (09.12.2026: a download that had
+// 450 KB unacknowledged never sent another byte). A carrier that declares
+// less from now on is not heard until the tunnel is made anew.
 func (t *TCPTunnel) watchMTU(trans transport.Transport) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -553,8 +602,30 @@ func (t *TCPTunnel) watchMTU(trans transport.Transport) {
 				t.cc = want
 				setCC(t.gvisorStack, want)
 			}
+			if want, raise := windowToApply(t.inflight, tunnelInflight(trans)); raise {
+				utils.Infof("[TUNNEL] TCP window for new connections: %s -> %s", windowName(t.inflight), windowName(want))
+				TuneTCPWindow(t.gvisorStack, want)
+				t.inflight = want
+			}
 		}
 	}
+}
+
+// windowToApply is the window hint to give the stack now that the carriers
+// declare want, false when none: only one larger than applied so far.
+func windowToApply(applied, want int) (int, bool) {
+	if want > applied {
+		return want, true
+	}
+	return 0, false
+}
+
+// windowName is a window hint for the log: the bytes, or "usual" for none.
+func windowName(inflight int) string {
+	if inflight < tcpInflightFloor {
+		return "usual"
+	}
+	return fmt.Sprintf("%d bytes", inflight)
 }
 
 // refused answers a packet the transport would not take because no live carrier

@@ -93,6 +93,9 @@ func (m *Manager) Session() *transport.Session { return m.session }
 // CarrierMTU forwards the session's carrier packet size (transport.CarrierMTUer).
 func (m *Manager) CarrierMTU() int { return m.session.CarrierMTU() }
 
+// InflightBytes forwards the session's window hint (transport.WindowHinter).
+func (m *Manager) InflightBytes() int { return m.session.InflightBytes() }
+
 // OnReliableStream forwards to the session (transport.StreamCarrierer).
 func (m *Manager) OnReliableStream() bool { return m.session.OnReliableStream() }
 
