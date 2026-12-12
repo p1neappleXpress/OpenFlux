@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +40,12 @@ const (
 	// Дедлайн чтения в основном цикле. С запасом над boardsPingInterval.
 	boardsReadDeadline = 90 * time.Second
 
-	// Таймаут ожидания 431 в handshake.
-	boardsHandshakeWait = 15 * time.Second
+	// Таймаут ожидания 431 в handshake. Доска отвечает 431 не сразу: 09.12.2026
+	// он пришёл через 13,5 с после subscribe с домашней линии и позже 15 с
+	// с датацентра - за 15 с транспорт не поднимался вовсе, переподключаясь
+	// по кругу (клиент получал от SOCKS «host unreachable»). 24.11 и 06.12
+	// хватало 3 с.
+	boardsHandshakeWait = 45 * time.Second
 )
 
 // ---- внутренние типы ----
@@ -68,6 +74,19 @@ type boardsSession struct {
 
 	// creatorHash — серверный хэш (из participant-connected/431).
 	creatorHash atomic.Pointer[string]
+
+	// drops are the objects handed over and not deleted from the board yet,
+	// one drop-objects for all of them when dropFlush fires (see dropLater).
+	dropMu    sync.Mutex
+	drops     []map[string]interface{}
+	dropFlush *time.Timer
+
+	// answers is where the read loop hands over the board's replies to the
+	// data events, for the writer (see writerLoop); watched are the other
+	// events whose reply is only logged.
+	answers chan acked
+	watchMu sync.Mutex
+	watched map[int64]string
 }
 
 func (s *boardsSession) safeWrite(msgType int, data []byte) error {
@@ -84,18 +103,75 @@ func shortStr(s string, n int) string {
 }
 
 func (s *boardsSession) writeEventObj(ns string, obj interface{}) error {
-	ack := s.ack.Add(1) - 1
+	_, err := s.writeEvent(ns, obj)
+	return err
+}
+
+// writeEvent sends an event to a namespace and returns the id the board's
+// answer will carry (see handleAck).
+func (s *boardsSession) writeEvent(ns string, obj interface{}) (int64, error) {
 	payload, err := json.Marshal([]interface{}{ns, obj})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	msg := fmt.Sprintf("42%d%s", ack, payload)
-	return s.safeWrite(websocket.TextMessage, []byte(msg))
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	id := s.ack.Add(1) - 1
+	return id, s.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("42%d%s", id, payload)))
+}
+
+// writeFrame sends an event built by dataEvent.
+func (s *boardsSession) writeFrame(frame string) error {
+	return s.safeWrite(websocket.TextMessage, []byte(frame))
+}
+
+// watch asks for the board's reply to an event to be logged (drop-objects, heartbeat).
+func (s *boardsSession) watch(id int64, kind string) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	if len(s.watched) >= 2*boardsWatchedMax {
+		for i := id - int64(len(s.watched)); i < id-int64(boardsWatchedMax); i++ {
+			delete(s.watched, i)
+		}
+	}
+	s.watched[id] = kind
+}
+
+// answer hands the board's reply of event id over: to the writer for a data
+// event, to the log for a watched one.
+func (s *boardsSession) answer(id int64, reply boardsReply) {
+	s.watchMu.Lock()
+	kind := s.watched[id]
+	delete(s.watched, id)
+	s.watchMu.Unlock()
+	if kind == "" {
+		select {
+		case s.answers <- acked{id, reply}:
+		default:
+		}
+		return
+	}
+	if reply.failed && utils.Throttled("boards.refused."+kind, 10*time.Second) {
+		utils.Debugf("[BOARDS] the board refused %s: code %d %s %s", kind, reply.code, reply.security, reply.detail)
+	}
 }
 
 func (s *boardsSession) writeRaw(raw string) error {
 	return s.safeWrite(websocket.TextMessage, []byte(raw))
 }
+
+// boardsBatchBytes is the coalescing batch size for this carrier, and so the
+// largest packet it puts into one board event. The board keeps a text object
+// of 65536 characters of base64, 48 KB, and loses anything larger without a
+// word - measured 09.12.2026: 48000-byte events arrived whole, 60000- and
+// 96000-byte ones never did. 44 KB leaves room for the framing and the
+// encryption. The board is paid per event as well as per byte (see
+// boardsEventRate), so each event carries as much as it keeps.
+// OPENFLUX_BATCH_BYTES overrides it (see transport.BatchSizeHinter).
+const boardsBatchBytes = 44 << 10
+
+// PreferredBatchBytes implements transport.BatchSizeHinter.
+func (t *BoardsTransport) PreferredBatchBytes() int { return boardsBatchBytes }
 
 // ---- транспорт ----
 
@@ -111,6 +187,11 @@ type BoardsTransport struct {
 
 	closeOnce sync.Once
 	done      chan struct{}
+
+	// What the sessions received and deleted from the board, for the
+	// periodic debug line (see writerLoop).
+	rxEvents, rxBytes  atomic.Uint64
+	dropCount, dropEvN atomic.Uint64
 
 	cookieJar *cookiejar.Jar
 	jarMu     sync.RWMutex
@@ -492,6 +573,10 @@ func randomHex(n int) string {
 
 // ---- WS lifecycle ----
 
+// boardsSocketURL is where a session dials; the scheme is overridden in unit
+// tests, which run a board of their own on plain HTTP.
+var boardsSocketURL = "wss://%s/socket.io/?EIO=4&transport=websocket"
+
 func (t *BoardsTransport) connectLoop(info boardsInfo) {
 	attempt := 0
 	for {
@@ -543,7 +628,7 @@ func reconnectBackoffBoards(n int) time.Duration {
 }
 
 func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
-	wsURL := fmt.Sprintf("wss://%s/socket.io/?EIO=4&transport=websocket", info.wsHost)
+	wsURL := fmt.Sprintf(boardsSocketURL, info.wsHost)
 
 	header := http.Header{}
 	header.Set("User-Agent", boardsUA)
@@ -561,7 +646,7 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
-		NetDialContext: dialIPv4FirstOn(t.network()),
+		NetDialContext:   dialIPv4FirstOn(t.network()),
 	}
 	utils.Debugf("[BOARDS] dial %s", wsURL)
 	conn, resp, err := dialer.Dial(wsURL, header)
@@ -577,9 +662,11 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 	participant := info.userHash
 	creator := info.userHash
 	sess := &boardsSession{
-		Info:  info,
-		Conn:  conn,
-		Queue: make(chan []byte, t.GetConfig().MaxQueueSize),
+		Info:    info,
+		Conn:    conn,
+		Queue:   make(chan []byte, t.GetConfig().MaxQueueSize),
+		answers: make(chan acked, 64),
+		watched: map[int64]string{},
 	}
 	sess.participant.Store(&participant)
 	sess.creatorHash.Store(&creator)
@@ -760,30 +847,269 @@ func (t *BoardsTransport) sendSubscribe(sess *boardsSession, participant string)
 // Сервер broadcast'ит как server-modify-objects, который обрабатывается
 // в handleServerModifyObjects.
 
+// What a board carries, measured 09.12.2026 with modify-objects written
+// straight to the socket (TestLiveBoardsCapacity): everything, from one
+// participant to another, up to about 750 KB of payload a second - 48 events
+// of 16 KB, 16 of 48 KB, or 8 of four objects - and the delay grows from
+// 140 ms to 340 ms on the way. A second sender shares that; a second receiver
+// costs the sender nothing. Offered more, the board queues for seconds and
+// loses most of it (1200 events a second: one in ten delivered, 7-9 s late),
+// which is what the unpaced writer of 0.18.0 offered: 0.3-0.8 Mbit/s through
+// the tunnel, the TCP inside it in recovery most of the time.
+const (
+	// Two buckets, so that neither limit of the board is exceeded whatever
+	// the batch size: events a second (OPENFLUX_BOARDS_RATE) and payload
+	// bytes a second (OPENFLUX_BOARDS_BPS), each with a burst of two large
+	// events.
+	boardsEventRate  = 48.0
+	boardsEventBurst = 4
+	boardsByteRate   = 720 * 1000
+	boardsByteBurst  = 96 * 1024
+
+	boardsWatchedMax = 128
+	boardsTick       = 50 * time.Millisecond
+	boardsLineEvery  = 5 * time.Second
+)
+
+// The board answers every event - the web client waits for the answer before
+// it sends its next edit. boardsWindow is how many data events it may still
+// owe an answer for, so that its queue cannot grow by ours. One that stays
+// unanswered for boardsAckLate, or four round trips, is sent again up to
+// boardsResends times; so is one it answers RATE_LIMITED (the web client
+// waits 1, 2 and 4 s), after boardsLimitWait for as long. One left unanswered
+// for boardsAckSilent while no other was answered means the board does not
+// answer: nothing waits for it from then on. Variables for the tests.
+var (
+	boardsWindow    = 6
+	boardsResends   = 3
+	boardsAckLate   = 2 * time.Second
+	boardsAckSilent = 6 * time.Second
+	boardsLimitWait = 500 * time.Millisecond
+
+	// boardsDropChunk objects, with boardsDropBytes of value among them, is
+	// what one drop-objects deletes: the board closes the connection of a
+	// participant that sends it a frame of about a megabyte, and an object
+	// as it came is tens of kilobytes.
+	boardsDropChunk = 100
+	boardsDropBytes = 256 * 1024
+
+	boardsRate = envFloatOr("OPENFLUX_BOARDS_RATE", boardsEventRate)
+	boardsBPS  = envFloatOr("OPENFLUX_BOARDS_BPS", boardsByteRate)
+	// boardsDropValues sends the objects to delete as they came, with their
+	// values (OPENFLUX_BOARDS_DROP_VALUES=0 leaves the values out).
+	boardsDropValues = os.Getenv("OPENFLUX_BOARDS_DROP_VALUES") != "0"
+)
+
+func envFloatOr(name string, def float64) float64 {
+	if v := os.Getenv(name); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			return f
+		}
+	}
+	return def
+}
+
+// boardsReply is the board's answer to an event of ours, as the web client
+// reads it: result, or an error - with securityCode RATE_LIMITED when the
+// board took too much in too short a time and the event has to go again.
+type boardsReply struct {
+	failed           bool
+	limited          bool
+	code             int
+	security, detail string
+}
+
+// acked is the answer to the event with that id.
+type acked struct {
+	id    int64
+	reply boardsReply
+}
+
+// waiting is a packet on its way out; tries is how often the board did not
+// take the event carrying it.
+type waiting struct {
+	pkt   []byte
+	tries int
+}
+
+// sentEvent is a data event on the socket that the board has not answered yet.
+type sentEvent struct {
+	id    int64
+	pkt   []byte
+	at    time.Time
+	tries int
+}
+
+// Whether the board answers data events: not known yet, it does, or it does
+// not (see boardsAckSilent).
+const (
+	asksUnknown = iota
+	asksYes
+	asksNo
+)
+
+// sendGate paces one session's data by count and by bytes, and holds it back
+// for a while after the board said RATE_LIMITED.
+type sendGate struct {
+	events, bytes float64
+	at            time.Time
+	pauseTill     time.Time
+}
+
+// delay is how long before an event of size bytes may go.
+func (g *sendGate) delay(now time.Time, size int) time.Duration {
+	if now.Before(g.pauseTill) {
+		return g.pauseTill.Sub(now)
+	}
+	if g.at.IsZero() {
+		g.at, g.events, g.bytes = now, boardsEventBurst, boardsByteBurst
+	}
+	dt := now.Sub(g.at).Seconds()
+	g.events = min(g.events+boardsRate*dt, boardsEventBurst)
+	g.bytes = min(g.bytes+boardsBPS*dt, boardsByteBurst)
+	g.at = now
+	byEvents := g.events
+	byBytes := g.bytes / float64(min(max(size, 1), boardsByteBurst))
+	switch {
+	case byEvents >= 1 && byBytes >= 1:
+		return 0
+	case byEvents <= byBytes:
+		return time.Duration((1 - byEvents) / boardsRate * float64(time.Second))
+	default:
+		return time.Duration((1 - byBytes) / boardsBPS * float64(min(max(size, 1), boardsByteBurst)) * float64(time.Second))
+	}
+}
+
+// take pays for an event of size bytes.
+func (g *sendGate) take(size int) {
+	g.events--
+	g.bytes -= float64(size)
+}
+
+func (g *sendGate) pause(d time.Duration) {
+	if till := time.Now().Add(d); till.After(g.pauseTill) {
+		g.pauseTill = till
+	}
+}
+
+// boardsStat counts a writer's events since its last debug line.
+type boardsStat struct {
+	sent, answered, again, refused, lost int64
+	bytes                                int64
+}
+
 func (t *BoardsTransport) writerLoop(sess *boardsSession) {
-	queue := sess.Queue
+	var (
+		gate   sendGate
+		wait   []waiting    // packets to go out, what goes again first
+		flight []*sentEvent // data events the board has not answered yet
+		asks   = asksUnknown
+		first  time.Time // when the first data event of this session left
+		rtt    time.Duration
+		st     boardsStat
+		last   = time.Now()
+		timer  = time.NewTimer(time.Hour)
+	)
+	defer timer.Stop()
+	tick := time.NewTicker(boardsTick)
+	defer tick.Stop()
 	for {
+		// What arrived meanwhile.
+	queue:
+		for {
+			select {
+			case pkt := <-sess.Queue:
+				wait = append(wait, waiting{pkt: pkt})
+			default:
+				break queue
+			}
+		}
+	answers:
+		for {
+			select {
+			case a := <-sess.answers:
+				flight, asks, rtt = t.answered(flight, a, &wait, &gate, &st, rtt, asks)
+			default:
+				break answers
+			}
+		}
+		if asks == asksUnknown && !first.IsZero() && time.Since(first) >= boardsAckSilent && st.answered == 0 {
+			utils.Debugf("[BOARDS] the board does not answer events: sending without repeats")
+			asks, flight = asksNo, nil
+		}
+		flight, asks = t.overdue(flight, &wait, &st, asks, rtt)
+
+		// What can go now.
+		next := boardsLineEvery
+		for len(wait) > 0 && (asks != asksYes || len(flight) < boardsWindow) {
+			w := wait[0]
+			if d := gate.delay(time.Now(), len(w.pkt)); d > 0 {
+				next = d
+				break
+			}
+			gate.take(len(w.pkt))
+			wait[0] = waiting{}
+			wait = wait[1:]
+			if first.IsZero() {
+				first = time.Now()
+			}
+			flight = t.sendData(sess, w, flight, &st, asks)
+		}
+		if utils.DebugEnabled() {
+			if since := time.Since(last); since >= boardsLineEvery {
+				t.line(&st, since, flight, wait, rtt, asks)
+				last = time.Now()
+			} else if gap := boardsLineEvery - since; gap < next {
+				next = gap
+			}
+		}
+		timer.Reset(next)
 		select {
 		case <-t.done:
 			return
-		case pkt := <-queue:
-			if err := t.sendNotifyPosition(sess, pkt); err != nil {
-				utils.Debugf("[BOARDS] notify-position: %v", err)
-			} else {
-				t.RecordSend(len(pkt))
-			}
+		case a := <-sess.answers:
+			flight, asks, rtt = t.answered(flight, a, &wait, &gate, &st, rtt, asks)
+		case pkt := <-sess.Queue:
+			wait = append(wait, waiting{pkt: pkt})
+		case <-tick.C:
+		case <-timer.C:
 		}
 	}
 }
 
-// sendNotifyPosition отправляет modify-objects с текстовым объектом.
-// Payload передаём в _attributes_.value как base64. Сервер broadcast'ит
-// это как server-modify-objects, который peer'ы обрабатывают.
-func (t *BoardsTransport) sendNotifyPosition(sess *boardsSession, pkt []byte) error {
-	// Уникальный ID объекта и случайные координаты.
+// sendData writes the event carrying a packet and, unless the board is known
+// not to answer, puts it among the unanswered.
+func (t *BoardsTransport) sendData(sess *boardsSession, w waiting, flight []*sentEvent, st *boardsStat, asks int) []*sentEvent {
+	id, frame, err := sess.dataEvent(w.pkt)
+	if err == nil {
+		err = sess.writeFrame(frame)
+	}
+	if err != nil {
+		utils.Debugf("[BOARDS] notify-position: %v", err)
+		st.lost++
+		return flight
+	}
+	t.RecordSend(len(w.pkt))
+	st.sent++
+	st.bytes += int64(len(w.pkt))
+	if asks == asksNo {
+		return flight
+	}
+	return append(flight, &sentEvent{id: id, pkt: w.pkt, at: time.Now(), tries: w.tries})
+}
+
+// dataEvent is the modify-objects carrying one packet: the frame to write,
+// and the id its answer will have. Payload передаём в _attributes_.value как
+// base64; сервер broadcast'ит это как server-modify-objects.
+func (s *boardsSession) dataEvent(pkt []byte) (int64, string, error) {
 	obj := buildModifyObjects(base64.StdEncoding.EncodeToString(pkt), randomHex(32),
-		mrand.Intn(2000), mrand.Intn(1200), *sess.creatorHash.Load(), *sess.participant.Load())
-	return sess.writeEventObj("dashboard", obj)
+		mrand.Intn(2000), mrand.Intn(1200), *s.creatorHash.Load(), *s.participant.Load())
+	payload, err := json.Marshal([]interface{}{"dashboard", obj})
+	if err != nil {
+		return 0, "", err
+	}
+	id := s.ack.Add(1) - 1
+	return id, fmt.Sprintf("42%d%s", id, payload), nil
 }
 
 // buildModifyObjects is the modify-objects event carrying one packet as a
@@ -835,23 +1161,144 @@ func BoardsModifyObjects(b64, objID string, x, y int, creator, participant strin
 	return body
 }
 
-// dropObjects отправляет drop-objects для удаления объектов с доски.
-func (t *BoardsTransport) dropObjects(sess *boardsSession, objects []map[string]interface{}) {
-	if len(objects) == 0 {
+// answered applies the board's reply: the event leaves the unanswered ones.
+func (t *BoardsTransport) answered(flight []*sentEvent, a acked, wait *[]waiting, gate *sendGate, st *boardsStat, rtt time.Duration, asks int) ([]*sentEvent, int, time.Duration) {
+	i := 0
+	for i < len(flight) && flight[i].id != a.id {
+		i++
+	}
+	if i == len(flight) {
+		return flight, asks, rtt // not a data event of this session, or not tracked any more
+	}
+	ev := flight[i]
+	flight = append(flight[:i], flight[i+1:]...)
+	if !a.reply.failed {
+		if r := time.Since(ev.at); rtt == 0 {
+			rtt = r
+		} else {
+			rtt = (7*rtt + r) / 8
+		}
+		st.answered++
+		return flight, asksYes, rtt
+	}
+	t.rejected(wait, ev, gate, st, a.reply)
+	return flight, asks, rtt
+}
+
+// rejected disposes of an event the board did not take: a rate-limited one
+// goes out again, ahead of the rest, once the gate's pause is over.
+func (t *BoardsTransport) rejected(wait *[]waiting, ev *sentEvent, gate *sendGate, st *boardsStat, r boardsReply) {
+	st.refused++
+	if r.limited && ev.tries < boardsResends {
+		gate.pause(boardsLimitWait << ev.tries)
+		*wait = append([]waiting{{pkt: ev.pkt, tries: ev.tries + 1}}, *wait...)
+		st.again++
 		return
 	}
+	st.lost++
+	if utils.Throttled("boards.refused.data", time.Second) {
+		utils.Debugf("[BOARDS] a packet is lost: the board refused its event (try %d of %d): code %d %s %s",
+			ev.tries+1, boardsResends+1, r.code, r.security, r.detail)
+	}
+}
+
+// overdue sends again the data events the board has not answered in time,
+// as long as it answers at all.
+func (t *BoardsTransport) overdue(flight []*sentEvent, wait *[]waiting, st *boardsStat, asks int, rtt time.Duration) ([]*sentEvent, int) {
+	if asks != asksYes {
+		return flight, asks
+	}
+	now, late := time.Now(), max(boardsAckLate, 4*rtt)
+	for len(flight) > 0 && now.Sub(flight[0].at) >= late {
+		ev := flight[0]
+		flight = flight[1:]
+		if ev.tries < boardsResends {
+			*wait = append([]waiting{{pkt: ev.pkt, tries: ev.tries + 1}}, *wait...)
+			st.again++
+		} else {
+			st.lost++
+			if utils.Throttled("boards.unanswered", time.Second) {
+				utils.Debugf("[BOARDS] a packet is lost: the board did not answer its event in %v (%d tries)", late.Round(time.Millisecond/10), ev.tries+1)
+			}
+		}
+	}
+	return flight, asks
+}
+
+// line is the writer's periodic debug line: what went out, what the board
+// did with it, and what came in.
+func (t *BoardsTransport) line(st *boardsStat, since time.Duration, flight []*sentEvent, wait []waiting, rtt time.Duration, asks int) {
+	rx, rxBytes := t.rxEvents.Swap(0), t.rxBytes.Swap(0)
+	dropped, dropEvents := t.dropCount.Swap(0), t.dropEvN.Swap(0)
+	utils.Debugf("[BOARDS] %.0fs: sent %d events, %.0f KB/s (rate %.0f/s, %.0f KB/s; %s); answered %d in %v; "+
+		"again %d, refused %d, lost %d; %d queued, %d unanswered; received %d events, %.0f KB/s; dropped %d objects in %d events",
+		since.Seconds(), st.sent, float64(st.bytes)/since.Seconds()/1e3, boardsRate, boardsBPS/1e3, map[bool]string{true: "values in drops", false: "no values in drops"}[boardsDropValues],
+		st.answered, (rtt + time.Millisecond/2).Round(time.Millisecond), st.again, st.refused, st.lost, len(wait), len(flight),
+		rx, float64(rxBytes)/since.Seconds()/1e3, dropped, dropEvents)
+	*st = boardsStat{}
+}
+
+// dropObjects отправляет drop-objects для удаления объектов с доски.
+func (t *BoardsTransport) dropObjects(sess *boardsSession, objects []map[string]interface{}) {
+	for len(objects) > 0 {
+		n := min(len(objects), boardsDropChunk)
+		t.dropChunk(sess, objects[:n])
+		objects = objects[n:]
+	}
+}
+
+// dropChunk deletes objects, at most boardsDropChunk, in one event; see
+// dropEntries for what it says about each.
+func (t *BoardsTransport) dropChunk(sess *boardsSession, objects []map[string]interface{}) {
 	obj := map[string]interface{}{
 		"action": "drop-objects",
 		"data": map[string]interface{}{
-			"objects": objects,
+			"objects": dropEntries(objects),
 		},
 		"participant": *sess.participant.Load(),
 	}
-	if err := sess.writeEventObj("dashboard", obj); err != nil {
+	id, err := sess.writeEvent("dashboard", obj)
+	if err != nil {
 		utils.Debugf("[BOARDS] drop-objects: %v", err)
-	} else {
-		utils.Debugf("[BOARDS] dropped %d objects", len(objects))
+		return
 	}
+	sess.watch(id, "drop-objects")
+	t.dropCount.Add(uint64(len(objects)))
+	t.dropEvN.Add(1)
+	utils.Debugf("[BOARDS] dropped %d objects", len(objects))
+}
+
+// dropEntries is what one drop-objects says about the objects it deletes:
+// as they came, or without their values (boardsDropValues) - the text has
+// been handed over and is on the board again on its way back.
+func dropEntries(objects []map[string]interface{}) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(objects))
+	for _, o := range objects {
+		if boardsDropValues {
+			out = append(out, o)
+			continue
+		}
+		e := make(map[string]interface{}, len(o))
+		for k, v := range o {
+			if attrs, ok := v.(map[string]interface{}); ok && k == "_attributes_" {
+				e[k] = withoutValue(attrs)
+				continue
+			}
+			e[k] = v
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func withoutValue(attrs map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(attrs))
+	for k, v := range attrs {
+		if k != "value" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // ---- keepalive ----
@@ -871,10 +1318,12 @@ func (t *BoardsTransport) keepAliveLoop(sess *boardsSession, stop chan struct{})
 				"data":        map[string]interface{}{},
 				"participant": *sess.participant.Load(),
 			}
-			if err := sess.writeEventObj("dashboard", obj); err != nil {
+			id, err := sess.writeEvent("dashboard", obj)
+			if err != nil {
 				utils.Debugf("[BOARDS] heartbeat: %v", err)
 				return
 			}
+			sess.watch(id, "heartbeat")
 		}
 	}
 }
@@ -892,6 +1341,7 @@ func (t *BoardsTransport) handleMessage(sess *boardsSession, raw []byte) {
 	}
 
 	if bytes.HasPrefix(raw, []byte("43")) {
+		t.handleAck(sess, raw)
 		t.handle431(sess, raw)
 		return
 	}
@@ -955,6 +1405,8 @@ func (t *BoardsTransport) handleParticipantConnected(sess *boardsSession, raw js
 func (t *BoardsTransport) handleServerModifyObjects(sess *boardsSession, raw json.RawMessage, action string) {
 	payloads, toDelete := ModifyObjectsPayloads(raw, *sess.participant.Load(), sess.Info.userHash, sess.Info.name)
 
+	t.rxEvents.Add(1)
+	t.rxBytes.Add(uint64(len(raw)))
 	for _, decoded := range payloads {
 		utils.Debugf("[BOARDS<-] %s pktlen=%d", action, len(decoded))
 		t.RecordReceive(len(decoded))
@@ -966,13 +1418,66 @@ func (t *BoardsTransport) handleServerModifyObjects(sess *boardsSession, raw jso
 		}
 	}
 
-	// Удаляем принятые объекты
 	if len(toDelete) > 0 {
-		utils.SafeGo("boards.cleanup", func() {
-			time.Sleep(100 * time.Millisecond) // Небольшая задержка перед удалением
-			t.dropObjects(sess, toDelete)
-		})
+		t.dropLater(sess, toDelete)
 	}
+}
+
+// boardsDropDelay is how long the objects handed over stay on the board
+// before a drop-objects deletes them, and boardsDropGap how long between
+// two drop-objects when more than one is due.
+const (
+	boardsDropDelay = 250 * time.Millisecond
+	boardsDropGap   = 100 * time.Millisecond
+)
+
+// dropLater deletes the objects the board just handed over: they collect
+// until dropFlush fires, then go out boardsDropChunk at a time. The board
+// closes the connection of a participant that sends it a frame of about a
+// megabyte, and at 750 KB a second a second of objects is just that.
+func (t *BoardsTransport) dropLater(sess *boardsSession, objects []map[string]interface{}) {
+	sess.dropMu.Lock()
+	defer sess.dropMu.Unlock()
+	sess.drops = append(sess.drops, objects...)
+	if sess.dropFlush == nil {
+		t.dropSoon(sess, boardsDropDelay)
+	}
+}
+
+// dropSoon sends what is due in d. The caller holds sess.dropMu.
+func (t *BoardsTransport) dropSoon(sess *boardsSession, d time.Duration) {
+	sess.dropFlush = time.AfterFunc(d, func() {
+		sess.dropMu.Lock()
+		chunk := takeDropChunk(&sess.drops)
+		if len(sess.drops) > 0 {
+			t.dropSoon(sess, boardsDropGap)
+		} else {
+			sess.dropFlush = nil
+		}
+		sess.dropMu.Unlock()
+		t.dropObjects(sess, chunk)
+	})
+}
+
+// takeDropChunk takes from the front of pending the objects of one
+// drop-objects: at most boardsDropChunk, holding at most boardsDropBytes of
+// value (an object always goes whole, so one may be over).
+func takeDropChunk(pending *[]map[string]interface{}) []map[string]interface{} {
+	var size int
+	n := 0
+	for n < len(*pending) && n < boardsDropChunk && (n == 0 || size <= boardsDropBytes) {
+		size += objectValueSize((*pending)[n])
+		n++
+	}
+	chunk := (*pending)[:n]
+	*pending = (*pending)[n:]
+	return chunk
+}
+
+func objectValueSize(o map[string]interface{}) int {
+	attrs, _ := o["_attributes_"].(map[string]interface{})
+	v, _ := attrs["value"].(string)
+	return len(v)
 }
 
 // ModifyObjectsPayloads reads a (server-)modify-objects event: the packets
@@ -1021,6 +1526,37 @@ func ModifyObjectsPayloads(raw json.RawMessage, myPart, myUser, myName string) (
 		})
 	}
 	return payloads, toDelete
+}
+
+// handleAck reads the board's answer to one of our events: "43<id>[reply]".
+// The reply is what the web client gets as the emit's acknowledgement.
+func (t *BoardsTransport) handleAck(sess *boardsSession, raw []byte) {
+	i := 2
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		i++
+	}
+	id, err := strconv.ParseInt(string(raw[2:i]), 10, 64)
+	if err != nil || i >= len(raw) || raw[i] != '[' {
+		return
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(raw[i:], &arr) != nil || len(arr) == 0 {
+		return
+	}
+	var r struct {
+		Error *struct {
+			Code         int    `json:"code"`
+			SecurityCode string `json:"securityCode"`
+			Description  string `json:"description"`
+		} `json:"error"`
+	}
+	reply := boardsReply{}
+	// An answer that is not an object, or not JSON, carried no error.
+	if bytes.TrimSpace(arr[0])[0] == '{' && json.Unmarshal(arr[0], &r) == nil && r.Error != nil {
+		reply = boardsReply{failed: true, code: r.Error.Code, security: r.Error.SecurityCode, detail: r.Error.Description}
+		reply.limited = r.Error.SecurityCode == "RATE_LIMITED"
+	}
+	sess.answer(id, reply)
 }
 
 func (t *BoardsTransport) handle431(sess *boardsSession, raw []byte) {

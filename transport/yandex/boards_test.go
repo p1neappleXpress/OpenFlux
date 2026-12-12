@@ -134,3 +134,13 @@ func TestBoardsApplyCookiesPopulatesBoardsAndYandexDomain(t *testing.T) {
 		}
 	}
 }
+
+// One board event per batch, and the board's cost is per event: the batches
+// are large (see boardsBatchBytes), as a target - a hint this size is above
+// the strict limit, so the batcher is free to cut a packet's batch around it.
+func TestBoardsWantsLargeBatches(t *testing.T) {
+	var hinter transport.BatchSizeHinter = NewBoardsTransport("https://boards.yandex.ru/whiteboard/?hash=abc", transport.DefaultConfig())
+	if n := hinter.PreferredBatchBytes(); n != boardsBatchBytes || n <= 4096 {
+		t.Fatalf("batch hint %d, want %d", n, boardsBatchBytes)
+	}
+}
