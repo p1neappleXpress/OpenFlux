@@ -106,3 +106,39 @@ func engineIOAwaitOpen(conn *websocket.Conn, timeout time.Duration) error {
 	}
 	return nil
 }
+
+// engineIOAwaitConnect waits for the socket.io CONNECT acknowledgement
+// ("40{...}") of a namespace before the first event goes out: a socket.io
+// frame that reaches the server before it has handled its CONNECT gets the
+// websocket dropped (#54, and measured live on 08.12.2026: 2 of 6 handshakes
+// survived otherwise, 6 of 6 with the wait). A CONNECT_ERROR packet ("44")
+// is returned as an error.
+func engineIOAwaitConnect(conn *websocket.Conn, timeout time.Duration) error {
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	defer conn.SetReadDeadline(time.Time{})
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("waiting for connect ack: %w", err)
+		}
+		if len(msg) == 0 {
+			continue
+		}
+		switch msg[0] {
+		case '4':
+			if len(msg) < 2 {
+				continue
+			}
+			switch msg[1] {
+			case '0':
+				return nil
+			case '4':
+				return fmt.Errorf("namespace connect refused: %s", shortStr(string(msg), 120))
+			}
+		case '2': // engine.io ping
+			if err := conn.WriteMessage(websocket.TextMessage, []byte("3")); err != nil {
+				return err
+			}
+		}
+	}
+}

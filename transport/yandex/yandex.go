@@ -1,6 +1,7 @@
 package yandex
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -384,6 +385,25 @@ func (t *YandexDocsTransport) connectToDoc(attempt int) {
 			return
 		}
 
+		// Namespace CONNECT, and the first event only once it is acknowledged:
+		// an auth that overtakes its CONNECT gets the websocket dropped without
+		// a reason. Measured live with a signed-in account on 08.12.2026: 2 of
+		// 6 handshakes survived with auth written right after CONNECT, 6 of 6
+		// with the acknowledgement awaited first, with and without a polling sid.
+		auth1 := fmt.Sprintf(`40{"token":"%s"}`, info.Token)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(auth1)); err != nil {
+			utils.Debugf("[YDOCS] namespace connect write failed: %v", err)
+			conn.Close()
+			t.scheduleReconnect(attempt)
+			return
+		}
+		if err := engineIOAwaitConnect(conn, 10*time.Second); err != nil {
+			utils.Debugf("[YDOCS] document namespace connect failed: %v", err)
+			conn.Close()
+			t.scheduleReconnect(attempt)
+			return
+		}
+
 		writeQueue := make(chan []byte, t.GetConfig().MaxQueueSize)
 		if existingSession != nil {
 			writeQueue = existingSession.WriteQueue
@@ -404,10 +424,6 @@ func (t *YandexDocsTransport) connectToDoc(attempt int) {
 		if existingSession == nil {
 			utils.SafeGo("yandex.writer", t.writerLoop)
 		}
-
-		// Auth - use safeWrite
-		auth1 := fmt.Sprintf(`40{"token":"%s"}`, info.Token)
-		session.safeWrite(websocket.TextMessage, []byte(auth1))
 
 		authData := map[string]interface{}{
 			"type": "auth", "docid": info.DocID, "token": "fghhfgsjdgfjs",
@@ -545,19 +561,29 @@ var yandexMsgInterval = func() time.Duration {
 }()
 
 // Keepalives of one size at one interval are a signature that survives
-// TLS. They now come at 0.5-1.5x the configured interval and carry random
-// padding after the marker; peers find the marker with strings.Contains, so
-// older nodes still recognize them (#81).
+// TLS. They come at 0.5-1.5x the configured interval and the payload
+// length is random. The marker leads the decoded payload; a peer finds it
+// there (#81 keep-alives carried it in the clear, see below).
 const keepAliveMarker = "---KA---"
 
-const keepAlivePadAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
 func keepAliveMessage() string {
-	pad := make([]byte, 4+mrand.IntN(48))
-	for i := range pad {
-		pad[i] = keepAlivePadAlphabet[mrand.IntN(len(keepAlivePadAlphabet))]
+	// An ordinary length-prefixed cursor whose payload merely carries the
+	// marker. The co-editing server checks that a cursor's prefix is the
+	// length of its decoded payload and drops the sender with
+	// "disconnectReason 4004 access deny" when it is not: measured live with
+	// a signed-in account on 08.12.2026, a valid 100 B cursor was relayed and
+	// the session stayed up, a mismatching prefix ended it within 100 ms.
+	// The earlier form ("18;---KA---" followed by characters that are not
+	// Base64) was such a mismatch and got every session kicked at its first
+	// keep-alive.
+	pad := 4 + mrand.IntN(48)
+	payload := make([]byte, len(keepAliveMarker)+pad)
+	copy(payload, keepAliveMarker)
+	for i := len(keepAliveMarker); i < len(payload); i++ {
+		payload[i] = byte(mrand.IntN(256))
 	}
-	return `42["message",{"type":"cursor","cursor":"18;` + keepAliveMarker + string(pad) + `"}]`
+	return fmt.Sprintf(`42["message",{"type":"cursor","cursor":"%d;%s"}]`,
+		len(payload), base64.StdEncoding.EncodeToString(payload))
 }
 
 func keepAliveDelay(interval time.Duration) time.Duration {
@@ -633,6 +659,8 @@ func (t *YandexDocsTransport) editorActivityLoop() {
 func (t *YandexDocsTransport) handleMessage(session *DocSession, data []byte) {
 	text := string(data)
 
+	// A keep-alive of a node older than 08.12.2026 carried the marker in the
+	// clear (and is kicked by the document server at its first keep-alive).
 	if strings.Contains(text, keepAliveMarker) {
 		return
 	}
@@ -657,6 +685,10 @@ func (t *YandexDocsTransport) handleMessage(session *DocSession, data []byte) {
 		decoded, err := base64.StdEncoding.DecodeString(base64Str)
 		if err != nil {
 			utils.Debugf("[YDOCS] Base64 decode error: %v", err)
+			return
+		}
+
+		if bytes.HasPrefix(decoded, []byte(keepAliveMarker)) {
 			return
 		}
 
