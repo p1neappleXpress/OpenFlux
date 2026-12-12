@@ -1673,7 +1673,9 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 // connect attempt had given up. Issuing data on the frame clock keeps the
 // whole stream evenly spaced, which is the only shape the SFU's forwarding path
 // has accepted so far.
-// publishFPS is how often runPublisherKeepalive's clock ticks.
+// publishFPS is how often runPublisherKeepalive's clock ticks, and so the
+// most one lane can carry: publishFPS * maxFramesPerTick tunnel pieces a
+// second.
 //
 // Raised from the original 30 to directly cut the tunnel's own round-trip
 // latency floor. Each hop a packet takes through this transport waits, on
@@ -1688,7 +1690,23 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 // budget fixes, because that budget was never the bottleneck: real traffic
 // measured nowhere near saturating even the original 30fps*maxFramesPerTick
 // ceiling. 120fps cuts the per-hop wait to under 9ms.
-var publishFPS = envIntDefault("TELEMOST_FPS", 25)
+//
+// At 25 (0.18.0) a lane was capped at 300 pieces/s, about 3 Mbit/s, however
+// little it lost: measured on 08.12.2026 with the exit and the client on one
+// server, a 45 s download through three lanes gave 3.9-4.3 Mbit/s on
+// average at 25, 8.0 at 50, 12.0 at 75 and 11.7 at 100 (200 and 48 frames
+// per tick at 25 were both slower than 100). 100 it is; the idle filler
+// below does not follow it.
+var publishFPS = envIntDefault("TELEMOST_FPS", 100)
+
+// idleFillerEvery: an idle lane sends its filler on this tick in so many,
+// about 25 a second whatever the clock rate, which is what the SFU sees
+// from an idle node and what the receiver's track expects. One filler per
+// tick would make a faster clock cost proportionally more idle traffic.
+var idleFillerEvery = max(1, publishFPS/idleFillerRate)
+
+const idleFillerRate = 25
+
 var vp8FrameMode = envOrDefault("TELEMOST_VP8_MODE", "frame")
 
 // rtpTimestampStep is how much the RTP timestamp advances per frame, at the
@@ -1773,7 +1791,12 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		}
 		if len(frames) == 0 {
-			frames = [][]byte{filler(sent)}
+			if sent%idleFillerEvery == 0 {
+				frames = [][]byte{filler(sent)}
+			} else {
+				sent++
+				continue
+			}
 		}
 		// Spread this tick's frames evenly across the tick instead of
 		// writing them back to back. Fragments carry a frameSeq
