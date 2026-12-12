@@ -94,7 +94,7 @@ func sendWindowed(t *testing.T, from *peer, n int, received *atomic.Int64, rxDon
 }
 
 func TestStripedFramesArriveInOrderBothWays(t *testing.T) {
-	newFakeCups(t)
+	newLiveCups(t)
 	cfg := fastConfig()
 	exit, client := startStripedPair(t, cfg)
 
@@ -120,7 +120,7 @@ func TestStripedFramesArriveInOrderBothWays(t *testing.T) {
 }
 
 func TestStripedFramesSurviveRelayCoordinateRounding(t *testing.T) {
-	f := newFakeCups(t)
+	f := newLiveCups(t)
 	f.locked(func() { f.roundWideCoordinates = true })
 	exit, client := startStripedPair(t, fastConfig())
 	for _, path := range [][2]*peer{{client, exit}, {exit, client}} {
@@ -133,11 +133,15 @@ func TestStripedFramesSurviveRelayCoordinateRounding(t *testing.T) {
 	}
 }
 
-func TestStripedFramesSurviveRelayCursorNoise(t *testing.T) {
-	f := newFakeCups(t)
-	f.locked(func() { f.jitterCursors = true })
+// The live server deletes a room whose call carries more than
+// maxCursorsPerCall cursors or a coordinate over cursorNumberMax (measured
+// 08.12.2026) and relays what it keeps exact: the wire stays inside both
+// and nothing arrives changed.
+func TestStripedCallsKeepToTheServerLimits(t *testing.T) {
+	f := newLiveCups(t)
+	f.locked(func() { f.roundWideCoordinates = true })
 	exit, client := startStripedPair(t, fastConfig())
-	const n = 10
+	const n = 40
 	for _, path := range [][2]*peer{{client, exit}, {exit, client}} {
 		for i := 0; i < n; i++ {
 			f := make([]byte, 1600)
@@ -149,7 +153,7 @@ func TestStripedFramesSurviveRelayCursorNoise(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		deadline := time.After(8 * time.Second)
+		deadline := time.After(20 * time.Second)
 		for i := 0; i < n; i++ {
 			select {
 			case b := <-path[1].got:
@@ -165,6 +169,94 @@ func TestStripedFramesSurviveRelayCursorNoise(t *testing.T) {
 				t.Fatalf("timed out waiting for frame %d/%d", i, n)
 			}
 		}
+	}
+	if v := f.violated(); v != 0 {
+		t.Fatalf("%d call(s) went over the server's limits, the rooms would be deleted", v)
+	}
+	if mc := f.maxCursorsSeen(); mc > maxCursorsPerCall || mc < maxCursorsPerCall-8 {
+		t.Fatalf("the fullest call carried %d cursors, want %d", mc, maxCursorsPerCall)
+	}
+}
+
+// pushFor sends frames of about a kilobyte for d, never more than a few
+// ahead of what the far side took, and counts the bytes that arrived in
+// got until the returned func is called.
+func pushFor(t *testing.T, from, exit *peer, d time.Duration, got *atomic.Int64) (stop func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case b := <-exit.got:
+				got.Add(int64(len(b)))
+			case <-done:
+				return
+			}
+		}
+	}()
+	frame := bytes.Repeat([]byte{0x5a}, 1000)
+	var sent int64
+	deadline := time.After(d)
+loop:
+	for {
+		select {
+		case <-deadline:
+			break loop
+		default:
+		}
+		if sent-got.Load() > 8<<10 {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		if err := from.Send(frame); err != nil {
+			t.Fatal(err)
+		}
+		sent += int64(len(frame))
+	}
+	return func() { close(done) }
+}
+
+// The server takes only so many requests a minute from one address, and
+// over it answers 429 (see rpcBudget): the rooms draw from one budget, and
+// nothing is ever refused.
+func TestStripeKeepsToTheRequestQuota(t *testing.T) {
+	f := newLiveCups(t)
+	// Both peers are one address here: each sends its 20 a second.
+	f.locked(func() { f.quota = 300 })
+	cfg := fastConfig()
+	cfg.RPCRate = 20 // 4 s of turns, the tokens the bucket starts with included
+	exit, client := startStripedPair(t, cfg)
+	var got atomic.Int64
+	stop := pushFor(t, client, exit, 4*time.Second, &got)
+	stop()
+	if n := f.refused(); n != 0 {
+		t.Fatalf("%d request(s) answered 429: the rooms did not keep to one budget", n)
+	}
+	if got.Load() == 0 {
+		t.Fatal("nothing arrived")
+	}
+	t.Logf("%.1f KB in 4 s, no refusal", float64(got.Load())/1024)
+}
+
+// A 429 means the server is refusing the address, not one room: every room
+// stops, so the requests already out are the last to be refused.
+func TestStripeStopsEveryRoomOnARefusal(t *testing.T) {
+	f := newLiveCups(t)
+	f.locked(func() { f.quota = 30 })
+	cfg := fastConfig()
+	cfg.RPCRate = 40 // well over: the refusal is sure to come
+	exit, client := startStripedPair(t, cfg)
+	var got atomic.Int64
+	stop := pushFor(t, client, exit, 3*time.Second, &got)
+	stop()
+	n := f.refused()
+	// What was in flight when the first refusals came back (a window on
+	// every room of either peer), and one more apiece from the rooms
+	// already past the budget: far from the hundreds an unhalted stripe
+	// would draw.
+	most := 2 * cfg.NumRooms * (cfg.SendWindow + 2)
+	if n == 0 || n > most {
+		t.Fatalf("%d request(s) answered 429, want the first refusal and what was in flight (at most %d)", n, most)
 	}
 }
 
@@ -195,7 +287,7 @@ func expectInOrderCounting(t *testing.T, p *peer, n int, within time.Duration, g
 // A room's socket drops mid-stream: what was in flight on it is resent on
 // the others, and the far side still gets every frame once and in order.
 func TestStripedStreamSurvivesDroppedSocket(t *testing.T) {
-	f := newFakeCups(t)
+	f := newLiveCups(t)
 	cfg := fastConfig()
 	cfg.SendInterval = 2 * time.Millisecond
 	exit, client := startStripedPair(t, cfg)
@@ -219,7 +311,7 @@ func TestStripedStreamSurvivesDroppedSocket(t *testing.T) {
 // wire a message holds whole pieces, so a lost one costs only its pieces,
 // which are resent, and the stream never falls out of step.
 func TestStripedStreamSurvivesLostMessages(t *testing.T) {
-	f := newFakeCups(t)
+	f := newLiveCups(t)
 	f.locked(func() { f.dropEvery = 7 })
 	cfg := fastConfig()
 	cfg.SendInterval = time.Millisecond
@@ -249,16 +341,14 @@ func TestStripedRoomsAddUp(t *testing.T) {
 		t.Skip("a throughput measurement: meaningless under the race detector")
 	}
 	rate := func(rooms int) float64 {
-		newFakeCups(t)
+		newLiveCups(t)
 		cfg := fastConfig()
 		cfg.NumRooms = rooms
-		// 8 KB / 8 ms = 1 MB/s a room: each room's own clock is the limit,
-		// not the CPU (three rooms at 12 KB / 4 ms is ~9 MB/s of cursor JSON
-		// in one process, which a CI runner can't carry).
-		cfg.MaxMessageData = 8192
-		cfg.SendInterval = 8 * time.Millisecond
+		// A call carries one piece and a room makes a call per RPCInterval:
+		// each room's own clock is the limit, not the CPU.
+		cfg.RPCInterval = 4 * time.Millisecond
 		exit, client := startStripedPair(t, cfg)
-		const n = 250 // ~3.7 MB
+		const n = 80 // ~1.2 MB
 		var got atomic.Int64
 		start := time.Now()
 		done := make(chan struct{})
@@ -298,6 +388,9 @@ func TestStripedRoomsAddUp(t *testing.T) {
 // An old list (bare array) keeps the old wire on both roles, so a new build
 // still talks to exits and clients from before the stripe.
 func TestOldRoomListKeepsOldWire(t *testing.T) {
+	// The old wire's six-byte numbers are over the live server's limits (it
+	// deletes the room for the first message), so this reaches only a relay
+	// from before them: the format is what is under test here.
 	newFakeCups(t)
 	exit, client := startPair(t, fastConfig())
 	if exit.striped || client.striped {
@@ -307,4 +400,20 @@ func TestOldRoomListKeepsOldWire(t *testing.T) {
 		t.Fatal("old list must not run a stripe")
 	}
 	deliver(t, client, exit, []byte("old-wire"), 2*time.Second)
+}
+
+// The window hint is the budget's pieces a second times inflightTime: with
+// the default budget 32805 bytes, less with a smaller rate, and none for a
+// node that is not limited.
+func TestInflightBytesIsTheBudgetTimesItsTime(t *testing.T) {
+	tr := NewCupsonlineTransport("", transport.DefaultConfig(), false)
+	for _, c := range []struct {
+		rate float64
+		want int
+	}{{0, 32805}, {8, 17496}, {-1, 0}} {
+		tr.config.RPCRate = c.rate
+		if got := tr.InflightBytes(); got != c.want {
+			t.Fatalf("RPCRate %v: window hint %d, want %d", c.rate, got, c.want)
+		}
+	}
 }

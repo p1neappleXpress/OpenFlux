@@ -1,7 +1,8 @@
 // cups.online: packets ride a real Centrifugo pub/sub channel as {row, column}
 // integer pairs in a "shared_editor_change_cursors" RPC (cups.online rejects a
 // non-numeric column but relays a cursor array of integers verbatim, in order).
-// Port of transport/cupsonline (cupsonline.go, stripe.go) as of core 0.14.5.
+// Port of transport/cupsonline (cupsonline.go, stripe.go), on the wire the
+// live server keeps (limits measured 08.12.2026, see below).
 //
 // Rooms: an exit started without a list (or whose rooms are all closed) creates
 // NUM_ROOMS of them and reports the packed list with raise("roomList"); a client
@@ -11,9 +12,10 @@
 // Two wires, chosen by the room list, as in the native transport:
 //   * striped (list v2, what every exit makes since 0.7.1): every room is a lane
 //     of the core's stripe (lanes.open). A room sends one message at a time
-//     (SEND_INTERVAL_MS apart, at most SEND_WINDOW unanswered), each holding
+//     (RPC_INTERVAL_MS apart, at most SEND_WINDOW unanswered), each holding
 //     whole stripe pieces only, [len u16][piece]..., pulled right before it
-//     leaves. The stripe numbers, acks, resends and reorders the pieces.
+//     leaves. The stripe numbers, acks, resends and reorders the pieces. A
+//     coordinate is two bytes, none above CURSOR_MAX.
 //   * old (list v1 / a single ?room=): frames round-robin over the rooms; a
 //     batch is one byte stream cut into messages and put together per sender.
 
@@ -47,10 +49,32 @@ var STREAM_RESYNC_AFTER_MS = 2000;
 var MAX_PAYLOAD_BYTES = 65535;
 var BYTES_PER_NUMBER = 6;
 
+// What the live server keeps, measured 08.12.2026 (cupsonline.go): a
+// coordinate is at most CURSOR_MAX and a call carries at most
+// MAX_CURSORS_PER_CALL cursors - break either and the room is deleted, with
+// every call after it refused; a connection relays about 8 calls a second and
+// an address gets about RPC_RATE requests a second, all rooms together,
+// before it is answered 429. So on the striped wire a coordinate is
+// STRIPE_BYTES_PER_NUMBER bytes, a call is one stripe piece with its length,
+// and every request of the node takes its turn on one budget.
+var CURSOR_MAX = 65535;
+var MAX_CURSORS_PER_CALL = 128;
+var STRIPE_BYTES_PER_NUMBER = 2;
+var STRIPE_MESSAGE_BYTES = MAX_CURSORS_PER_CALL * 2 * STRIPE_BYTES_PER_NUMBER;
+var STRIPE_ACK_BYTES = 10; // an ack that lists no holes
+// A piece is what one call carries alone: the message less the chunk length,
+// room for the ack, the piece's own length and the stripe's header.
+var STRIPE_PIECE_BYTES = STRIPE_MESSAGE_BYTES - 2 - STRIPE_ACK_BYTES - 2 - 2 - 10;
+var RPC_INTERVAL_MS = 140;
+var RPC_RATE = 15;
+var RPC_PAUSE_FIRST_MS = 10000;
+var RPC_PAUSE_STEPS = 3;
+var RPC_PAUSE_RESET_MS = 60000;
+
 // The stripe, as stripe.go: a room loses nothing while its socket is up (no
 // spare copies) and answers a busy message in up to a second or so.
 var STRIPE = {
-  pieceBytes: 8192 / 4 - 2 - 10,
+  pieceBytes: STRIPE_PIECE_BYTES,
   deadAfterMs: 3000,
   noDups: true,
   initRtoMs: 2000,
@@ -59,10 +83,42 @@ var STRIPE = {
   noPacing: true,
   codelTargetMs: 1500,
   codelIntervalMs: 6000,
-  ackIntervalMs: 100,
+  ackIntervalMs: 250, // every ack is a request off the same budget
   holeDeadlineMs: 10000,
   laneWindow: true,
 };
+
+// ---- request budget: one for all the rooms, as the server keeps one per
+// address ----
+
+var budget = { tokens: RPC_RATE, at: 0, pauseTill: 0, lastRefusal: 0, pauses: 0 };
+
+// budgetDelay takes the next request's turn and says how long to wait for it
+// (0: go). A second's worth of turns may be saved up, no more.
+function budgetDelay(now) {
+  if (now < budget.pauseTill) return budget.pauseTill - now;
+  if (!budget.at) budget.at = now;
+  budget.tokens = Math.min(budget.tokens + RPC_RATE * (now - budget.at) / 1000, RPC_RATE);
+  budget.at = now;
+  if (budget.tokens >= 1) {
+    budget.tokens -= 1;
+    return 0;
+  }
+  return (1 - budget.tokens) / RPC_RATE * 1000;
+}
+
+// budgetRefused: the server answered 429. What is already in flight on the
+// other rooms comes back refused within a second, which is the same refusal.
+function budgetRefused(now) {
+  if (now - budget.lastRefusal >= 1000) {
+    if (now - budget.lastRefusal > RPC_PAUSE_RESET_MS) budget.pauses = 0;
+    budget.pauses = Math.min(budget.pauses + 1, RPC_PAUSE_STEPS);
+    var till = now + RPC_PAUSE_FIRST_MS * Math.pow(2, budget.pauses - 1);
+    if (till > budget.pauseTill) budget.pauseTill = till;
+  }
+  budget.lastRefusal = now;
+  budget.tokens = 0;
+}
 
 var ROOM_RE = /data-room="\{&quot;uuid&quot;:\s*&quot;([0-9a-f-]{36})&quot;/;
 var USER_RE = /data-user="\{&quot;uuid&quot;:\s*&quot;([0-9a-f-]{36})&quot;/;
@@ -375,6 +431,7 @@ Room.prototype.handleLine = function (line) {
       if (--this.inflight < 0) this.inflight = 0;
       this.wake();
     }
+    if (obj.error && obj.error.code === 429) budgetRefused(Date.now());
     for (var i = 0; i < this.pendingWaiters.length; i++) {
       if (this.pendingWaiters[i].id === obj.id) {
         var w = this.pendingWaiters.splice(i, 1)[0];
@@ -397,6 +454,11 @@ Room.prototype.handleLine = function (line) {
     if (!c || typeof c.row !== "number" || c.row < 0) return;
     nums[2 * j] = c.row;
     nums[2 * j + 1] = typeof c.column === "number" && c.column >= 0 ? c.column : 0;
+  }
+  if (striped) {
+    // Two bytes a coordinate, none above the limit a sender of this wire
+    // keeps to: anything else is not ours.
+    for (j = 0; j < nums.length; j++) if (nums[j] > CURSOR_MAX) return;
   }
   var decoded = numbersToBytes(nums);
   if (decoded.length < 2) return;
@@ -460,6 +522,14 @@ Room.prototype.readStream = function (sender, chunk) {
 };
 
 function numbersToBytes(nums) {
+  if (striped) {
+    var narrow = new Uint8Array(nums.length * STRIPE_BYTES_PER_NUMBER);
+    for (var k = 0; k < nums.length; k++) {
+      narrow[2 * k] = (nums[k] >> 8) & 255;
+      narrow[2 * k + 1] = nums[k] & 255;
+    }
+    return narrow;
+  }
   var out = new Uint8Array(nums.length * BYTES_PER_NUMBER);
   for (var i = 0; i < nums.length; i++) {
     var v = nums[i];
@@ -479,6 +549,15 @@ function numbersToBytes(nums) {
 // cursorsFromBytes packs a blob into {row, column} pairs of 6-byte integers,
 // the last one zero-padded.
 function cursorsFromBytes(blob) {
+  if (striped) {
+    var m = Math.ceil(blob.length / STRIPE_BYTES_PER_NUMBER), pair = new Array(m);
+    for (var k = 0; k < m; k++) {
+      pair[k] = (blob[2 * k] << 8) | (blob[2 * k + 1] || 0);
+    }
+    var narrow = new Array(Math.ceil(m / 2));
+    for (k = 0; k < m; k += 2) narrow[k / 2] = { row: pair[k], column: k + 1 < m ? pair[k + 1] : 0 };
+    return narrow;
+  }
   var n = Math.ceil(blob.length / BYTES_PER_NUMBER);
   var nums = new Array(n);
   for (var i = 0; i < n; i++) {
@@ -532,14 +611,22 @@ Room.prototype.pump = function () {
     this.schedulePump(LANE_POLL_IDLE_MS, true); // a reply wakes it sooner
     return;
   }
-  var wait = SEND_INTERVAL_MS - (Date.now() - this.lastSend);
+  var wait = RPC_INTERVAL_MS - (Date.now() - this.lastSend);
   if (wait > 0) {
     this.schedulePump(wait, false);
     return;
   }
+  wait = budgetDelay(Date.now());
+  if (wait > 0) {
+    this.schedulePump(wait, true); // the node's turn, or the pause after a 429
+    return;
+  }
   var parts = [], size = 0;
+  // The call's payload is the pieces with their lengths: together no more
+  // than the server relays whole.
+  var limit = STRIPE_MESSAGE_BYTES - 2;
   var add = function (p) {
-    if (size + 2 + p.length > MAX_MESSAGE_DATA) return false;
+    if (size + 2 + p.length > limit) return false;
     parts.push(p);
     size += 2 + p.length;
     return true;
@@ -576,7 +663,7 @@ Room.prototype.pump = function () {
     this.inflight--;
     return; // the socket is closing; the stripe resends
   }
-  this.schedulePump(SEND_INTERVAL_MS, false);
+  this.schedulePump(RPC_INTERVAL_MS, false);
 };
 
 // ---- old-wire send ----
@@ -800,7 +887,7 @@ var Transport = {
   info: function () {
     return {
       name: "cupsonline",
-      version: "1.3.0",
+      version: "1.4.0",
       mtu: 0,
       reliable: false,
       ordered: false,

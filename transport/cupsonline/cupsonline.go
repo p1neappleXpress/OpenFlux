@@ -111,6 +111,17 @@ type CupsonlineConfig struct {
 	NumRooms        int
 	RoomCreatePause time.Duration
 
+	// RPCInterval is the least gap between two cursor calls of one room on
+	// the striped wire, and AckInterval how oftener than never the receiver
+	// acks (each ack is a call on one of its rooms). 0: rpcInterval and
+	// ackInterval. Tests shorten both against the in-process fake.
+	RPCInterval time.Duration
+	AckInterval time.Duration
+	// RPCRate is how many requests a second all the rooms of one node send
+	// together: the server counts the requests of an address (see
+	// rpcBudget). 0: the default; negative: unlimited (tests).
+	RPCRate float64
+
 	StatsInterval time.Duration
 	// Network the rooms' sockets dial through (TransportConfig.Network).
 	Network string
@@ -146,6 +157,9 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 		BatchTimeout: 2 * time.Millisecond,
 		SendInterval: 12 * time.Millisecond,
 		SendWindow:   3,
+		RPCInterval:  rpcInterval,
+		AckInterval:  ackInterval,
+		RPCRate:      rpcRateSetting(),
 		// The old (unstriped) wire: a batch arrives as a burst of messages
 		// SendInterval apart, well under a second even for the largest packet.
 		StreamResyncAfter: 2 * time.Second,
@@ -415,24 +429,31 @@ func parseRoomList(rawURL string) []string {
 // parseRooms is parseRoomList plus whether the list is in the striped format
 // (transport.PackRooms): a single ?room= (a phpbox exit) never is.
 func parseRooms(rawURL string) ([]string, bool) {
+	ids, striped, _ := parseRoomsText(rawURL)
+	return ids, striped
+}
+
+// parseRoomsText is parseRooms plus whether the list is in the third format,
+// a stripe whose lanes carry in the rooms' text (transport.PackTextRooms).
+func parseRoomsText(rawURL string) (ids []string, striped, text bool) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
-		return nil, false
+		return nil, false, false
 	}
 	if u, err := url.Parse(rawURL); err == nil {
 		q := u.Query()
 		if packed := q.Get("rooms"); packed != "" {
 			if ids, striped, err := transport.UnpackRooms(packed); err == nil {
-				return ids, striped
+				return ids, striped, striped && transport.TextRooms(packed)
 			}
 		} else if single := q.Get("room"); single != "" {
-			return []string{single}, false
+			return []string{single}, false, false
 		}
 	}
 	if ids, striped, err := transport.UnpackRooms(rawURL); err == nil {
-		return ids, striped
+		return ids, striped, striped && transport.TextRooms(rawURL)
 	}
-	return nil, false
+	return nil, false, false
 }
 
 func createRooms(ctx context.Context, baseURL string, n int, pause time.Duration) ([]*cupsAuth, error) {
@@ -623,9 +644,26 @@ type cupsWS struct {
 	dataIDs  sync.Map
 	// framed: on the striped wire every message carries whole packets only
 	// (see pullLoop), so it is read on its own, without a stream buffer.
-	framed         bool
-	compactCursors atomic.Bool
-	cursorReply    atomic.Bool
+	framed bool
+	// budget is the requests this node may still make, shared by its rooms;
+	// nil: unlimited.
+	budget *rpcBudget
+
+	// code: the room carries transport in its text, not in cursors (see
+	// code.go); writer: this node is the one that writes it. codeSeq is the
+	// number in the last text this node wrote, so it knows its own echoes.
+	// codeLast and codeKnown are the room's text as the writer last left it
+	// (writer goroutine only); codeWait is the calls waiting for a reply.
+	code, writer bool
+	codeSeq      atomic.Uint32
+	codeMu       sync.Mutex
+	codeWait     map[int64]chan codeAnswer
+	codeLast     string
+	codeKnown    bool
+	// codeHead is the first part of a piece cut across two messages, waiting
+	// for the rest, whose number is codePartID (the reader goroutine only).
+	codeHead   []byte
+	codePartID uint16
 
 	stats *channelStats
 }
@@ -822,6 +860,9 @@ func (w *cupsWS) connectAndServe() error {
 	// window forever.
 	w.inflight.Store(0)
 	w.dataIDs.Range(func(k, _ any) bool { w.dataIDs.Delete(k); return true })
+	if w.code {
+		w.failCodeCalls(errNoSocket)
+	}
 
 	if err := w.writeJSON(map[string]interface{}{
 		"id": 1, "connect": map[string]interface{}{"token": a.connToken, "name": "js"},
@@ -871,6 +912,10 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 		case <-w.ctx.Done():
 			return
 		case <-t.C:
+			// A request like any other: it counts the same on the server.
+			if w.budget != nil && !w.budget.wait(w.ctx) {
+				return
+			}
 			_ = w.writeJSON(map[string]interface{}{
 				"rpc": map[string]interface{}{
 					"method": "shared_editor_ping",
@@ -883,6 +928,12 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 }
 
 func (w *cupsWS) sendLoop() {
+	if w.writer {
+		if src := w.pull.Load(); src != nil {
+			w.codeLoop(*src)
+		}
+		return
+	}
 	if src := w.pull.Load(); src != nil {
 		w.pullLoop(*src)
 		return
@@ -986,7 +1037,6 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	var next []byte // a pulled piece that did not fit the last message
 	limit := w.config.MaxMessageData
 	buf := make([]byte, 0, limit)
-	var nextProbe, probeUntil time.Time
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
 	add := func(p []byte) bool {
@@ -1007,9 +1057,6 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			}
 			continue
 		}
-		if probeUntil.IsZero() {
-			probeUntil = time.Now().Add(2 * time.Second)
-		}
 		// Ack gate: wait while this room already has its window of RPCs
 		// unanswered, so a slow room (or uplink) holds the data in the
 		// stripe's queue instead of flooding the server with messages it
@@ -1027,28 +1074,24 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		if !w.connected.Load() {
 			continue
 		}
-		if d := w.config.SendInterval - time.Since(w.lastSend); d > 0 {
+		if w.budget != nil && !w.budget.wait(w.ctx) {
+			return
+		}
+		// A room sends no faster than the server relays (RPCInterval), not
+		// SendInterval: the server takes a fast room's calls and drops half
+		// of them from the relay without a word.
+		interval := w.config.RPCInterval
+		if interval <= 0 {
+			interval = rpcInterval
+		}
+		if d := interval - time.Since(w.lastSend); d > 0 {
 			if !sleepCtx(w.ctx, d) {
 				return
 			}
 		}
-		if w.cursorReply.Swap(false) {
-			_ = w.sendCursorProbe(cursorProbeReply)
-		} else if !w.compactCursors.Load() && !time.Now().Before(nextProbe) {
-			_ = w.sendCursorProbe(cursorProbeOffer)
-			nextProbe = time.Now().Add(time.Second)
-		}
-		compact := w.compactCursors.Load()
-		if !compact && time.Now().Before(probeUntil) {
-			if !sleepCtx(w.ctx, 25*time.Millisecond) {
-				return
-			}
-			continue
-		}
-		limit = w.config.MaxMessageData
-		if compact {
-			limit = stripeMessageBytes(limit)
-		}
+		// The call's payload is this plus the length in front of every
+		// piece: together no more than the server relays whole.
+		limit = stripeMessageBytes - 2
 		buf = buf[:0]
 		if next != nil && add(next) {
 			next = nil
@@ -1085,7 +1128,7 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		id := w.nextID()
 		w.dataIDs.Store(id, struct{}{})
 		w.inflight.Add(1)
-		if err := w.sendCursorChunk(buf, id, compact); err != nil {
+		if err := w.sendChunkID(buf, id); err != nil {
 			w.dataIDs.Delete(id)
 			w.inflight.Add(-1)
 			w.stats.dropped.Add(1)
@@ -1149,29 +1192,14 @@ func (w *cupsWS) sendChunk(chunk []byte) error {
 // sendChunkID is sendChunk with the command id chosen by the caller, so the
 // striped puller can track the id it just put in flight.
 func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
-	return w.sendCursorChunk(chunk, id, false)
-}
-
-func (w *cupsWS) sendCursorChunk(chunk []byte, id int64, compact bool) error {
 	payload := make([]byte, 2+len(chunk))
 	binary.BigEndian.PutUint16(payload[:2], uint16(len(chunk)))
 	copy(payload[2:], chunk)
 	width := bytesPerNumber
-	if compact {
+	if w.framed {
 		width = stripedBytesPerNumber
 	}
 	return w.writeCursors(cursorsFromBytesWidth(payload, width), id)
-}
-
-// A probe has zero chunk length, so legacy peers ignore it after removing
-// the padding. Its second coordinate distinguishes an offer from a reply.
-const (
-	cursorProbeOffer = 1
-	cursorProbeReply = 2
-)
-
-func (w *cupsWS) sendCursorProbe(kind uint16) error {
-	return w.writeCursors(cursorsFromBytesWidth([]byte{0, 0, byte(kind >> 8), byte(kind)}, stripedBytesPerNumber), w.nextID())
 }
 
 func (w *cupsWS) writeCursors(cursors []map[string]interface{}, id int64) error {
@@ -1192,17 +1220,228 @@ func (w *cupsWS) writeCursors(cursors []map[string]interface{}, id int64) error 
 
 const (
 	bytesPerNumber = 6 // Original format, also used by existing PHP exits.
-	// Live relays add ±10,000 jitter to cursors[1:] and may also round wide
-	// coordinates as float32. Shifting 16 data bits left by 15 with a +0x4000
-	// midpoint and a 1<<31 marker keeps every encoded value in [0x80004000,
-	// 0xFFFFC000] (18 significant bits <= float32's 24-bit mantissa), stays
-	// strictly below legacy 6-byte non-empty chunks (>= 1<<32), and survives
-	// any additive noise in [-16384, +16383] with zero bit errors.
+	// On the striped wire a coordinate is two bytes of payload.
 	stripedBytesPerNumber = 2
-	stripedCursorShift    = 15
-	stripedCursorBias     = uint64(1) << (stripedCursorShift - 1) // 0x4000 = 16384
-	stripedCursorMarker   = uint64(1) << (8*stripedBytesPerNumber + stripedCursorShift)
 )
+
+// What one change_cursors call may carry on the striped wire, as the live
+// server limits it (measured 08.12.2026 with two users in one room):
+//
+//   - at most maxCursorsPerCall cursors. 128 were relayed whole; with the
+//     129th the call was still answered "ok" and the room deleted a moment
+//     later - every call after it was refused with "Нет доступа для
+//     изменения данной комнаты" and the room's page was gone (404).
+//   - every coordinate at most cursorNumberMax. 65535 was accepted for a
+//     row and for a column alike; 99999 as a column and 500000 as a row each
+//     cost the room the same way.
+//
+// The striped encoding used to put a marker at 1<<31 over a 15-bit guard
+// band, to ride out the +/-10,000 relay jitter of that time. Both are over
+// the limit now, and the jitter is gone with it: cursors arrive exact,
+// whole and in order. A coordinate is simply 16 bits of the payload.
+const (
+	maxCursorsPerCall = 128
+	cursorNumberMax   = 1<<16 - 1
+)
+
+// rpcInterval is the least gap between two change_cursors calls of one
+// room. The server relays about eight calls a second per connection:
+// measured at 7.8 a second every call arrived whole, at 10.8 half did and
+// at 14.8 four in ten, each still answered "ok" (08.12.2026, 128 cursors a
+// call). Sending faster only loses.
+const rpcInterval = 140 * time.Millisecond
+
+// ackInterval: how often a receiver acks while data flows. Every ack is a
+// call on one of the receiver's rooms, out of the rpcInterval a room may
+// make, and a request off the address's budget (rpcBudget) - which is also
+// what its own data would draw, so the acks leave most of it to them.
+const ackInterval = 250 * time.Millisecond
+
+// rpcBudgetRate is how many requests a second a node makes by default, all
+// its rooms together: under the server's ~18, room for the keep-alives.
+const rpcBudgetRate = 15.0
+
+// rpcRateSetting is RPCRate's default; CUPS_RPC_RATE (requests a second)
+// overrides it.
+func rpcRateSetting() float64 {
+	if n, err := strconv.ParseFloat(os.Getenv("CUPS_RPC_RATE"), 64); err == nil && n != 0 {
+		return n
+	}
+	return 0
+}
+
+// rpcBudget is what one address may ask of the server. Its requests are
+// counted together over every connection of the address, on top of the
+// rpcInterval each one keeps to. Measured 08.12.2026: four connections
+// sending about 23 calls a second in all ran free for 50 s, were refused
+// for 25, ran free for 30, were refused again - about 1100 requests a
+// minute - while one connection at 7 a second was never refused. Over the
+// mark every request is answered "429 Превышено допустимое число отправок
+// запроса", the piece it carried is not relayed, and the connections were
+// closed a little later. So the rooms draw from one bucket, and a refusal
+// stops them all: going on asking draws more refusals, and a resend costs
+// a request as well.
+//
+// The two runs of 08.12 and one of 09.12 (two rooms at 15.8 calls a second,
+// refused after 34 s) fit a bucket of about 500 requests filled at about
+// 12.5 a second, while one connection at 8 a second was never refused in
+// 1214 calls (09.12). A refused request is not free: asked again every
+// 250 ms, the server kept refusing for 15-20 s.
+type rpcBudget struct {
+	rate float64 // requests a second
+	// cap is the most requests saved up at once: a second's worth, unless a
+	// node is let to spend the server's own stock (newCodeBudget).
+	cap float64
+	// What follows a refusal when cut is set: one pause of this long instead
+	// of the steps of rpcPauseFirst, the rate cut by cut of itself down to
+	// half of base, and brought back towards base by a tenth every
+	// rpcPauseReset without a refusal.
+	pause     time.Duration
+	cut, base float64
+
+	mu          sync.Mutex
+	tokens      float64
+	at          time.Time
+	pauseTill   time.Time
+	lastRefusal time.Time
+	pauses      int
+}
+
+// rpcPauseFirst is how long every room waits after the server's first 429,
+// twice as long after the next; rpcPauseSteps is the longest that gets. The
+// server keeps refusing for about half a minute.
+const (
+	rpcPauseFirst = 10 * time.Second
+	rpcPauseSteps = 3
+	rpcPauseReset = time.Minute
+)
+
+// newRPCBudget: rate 0 is the default, below 0 no limit at all (nil).
+func newRPCBudget(rate float64) *rpcBudget {
+	if rate < 0 {
+		return nil
+	}
+	if rate == 0 {
+		rate = rpcBudgetRate
+	}
+	return &rpcBudget{rate: rate, cap: rate, tokens: rate}
+}
+
+// The text channel keeps to the same bucket with far fewer, far larger
+// calls (code.go), so it starts with a stock to take at once and a rate to
+// keep to once that is spent: 11 of the server's 12.5 a second, and 300 of
+// its 500 at once - the rest stays for the requests of the other kind (the
+// acks, the pings) and for a fresh start after a long transfer.
+// CUPS_CODE_RATE (calls a second) and CUPS_CODE_BURST (calls) override.
+const (
+	codeBudgetRate  = 11.0
+	codeBurstCalls  = 300
+	codeRefusePause = 1500 * time.Millisecond
+	codeRateCut     = 0.15
+)
+
+// newCodeBudget is the bucket the rooms of the text channel draw from. A
+// rate above zero is the node's own setting (RPCRate); nil leaves the rooms
+// free, as in tests.
+func newCodeBudget(rate float64) *rpcBudget {
+	if rate < 0 {
+		return nil
+	}
+	if n, err := strconv.ParseFloat(os.Getenv("CUPS_CODE_RATE"), 64); err == nil && n > 0 {
+		rate = n
+	} else if rate == 0 {
+		rate = codeBudgetRate
+	}
+	burst := float64(codeBurstCalls)
+	if n := envInt("CUPS_CODE_BURST"); n > 0 {
+		burst = float64(n)
+	}
+	return &rpcBudget{rate: rate, cap: burst, pause: codeRefusePause, cut: codeRateCut, base: rate, tokens: burst}
+}
+
+// stocked says whether a good part of the budget's stock is still to spend:
+// a transfer that begins now runs at the rooms' speed, not the rate's.
+func (b *rpcBudget) stocked() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.tokens >= b.cap/4
+}
+
+// rateNow is the rate the budget keeps to just now.
+func (b *rpcBudget) rateNow() float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rate
+}
+
+// wait blocks until the caller may send one request; false if ctx ended
+// first.
+func (b *rpcBudget) wait(ctx context.Context) bool {
+	for {
+		d := b.delay()
+		if d <= 0 {
+			return true
+		}
+		if !sleepCtx(ctx, d) {
+			return false
+		}
+	}
+}
+
+// delay takes the next request's turn and says how long to wait for it. A
+// second's worth of turns may be saved up, no more - or as much as the
+// budget's cap says.
+func (b *rpcBudget) delay() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if now.Before(b.pauseTill) {
+		return b.pauseTill.Sub(now)
+	}
+	if b.cut > 0 && b.rate < b.base && !b.lastRefusal.IsZero() && now.Sub(b.lastRefusal) >= rpcPauseReset {
+		b.rate = min(b.rate*1.1, b.base)
+		b.lastRefusal = now
+	}
+	if b.at.IsZero() {
+		b.at = now
+	}
+	b.tokens = min(b.tokens+b.rate*now.Sub(b.at).Seconds(), b.cap)
+	b.at = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return 0
+	}
+	return time.Duration((1 - b.tokens) / b.rate * float64(time.Second))
+}
+
+// refused notes the server's 429 to one of our requests and returns how long
+// the rooms wait from now. What was already in flight on the other rooms
+// comes back refused within a second: that is the same refusal.
+func (b *rpcBudget) refused(now time.Time) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if now.Sub(b.lastRefusal) >= time.Second {
+		if now.Sub(b.lastRefusal) > rpcPauseReset {
+			b.pauses = 0
+		}
+		b.pauses = min(b.pauses+1, rpcPauseSteps)
+		wait := rpcPauseFirst << (b.pauses - 1)
+		if b.pause > 0 {
+			wait = b.pause
+		}
+		if till := now.Add(wait); till.After(b.pauseTill) {
+			b.pauseTill = till
+		}
+	}
+	b.lastRefusal, b.tokens = now, 0
+	if b.cut > 0 {
+		// A node with a stock to spend has run the server's bucket dry:
+		// nothing accrues while its rooms wait, and it asks slower.
+		b.at = b.pauseTill
+		b.rate = max(b.rate*(1-b.cut), b.base/2)
+	}
+	return b.pauseTill.Sub(now)
+}
 
 // cursorsFromBytes packs a blob into {row, column} integer pairs. The data
 // rides in the numbers because cups.online rejects a non-numeric column but
@@ -1215,17 +1454,11 @@ func cursorsFromBytes(blob []byte) []map[string]interface{} {
 
 func cursorsFromBytesWidth(blob []byte, width int) []map[string]interface{} {
 	nums := packNumbersWidth(blob, width)
-	encode := func(x uint64) uint64 {
-		if width == stripedBytesPerNumber {
-			return stripedCursorMarker | (x << stripedCursorShift) | stripedCursorBias
-		}
-		return x
-	}
 	cursors := make([]map[string]interface{}, 0, (len(nums)+1)/2)
 	for i := 0; i < len(nums); i += 2 {
-		c := map[string]interface{}{"row": encode(nums[i]), "column": encode(0)}
+		c := map[string]interface{}{"row": nums[i], "column": uint64(0)}
 		if i+1 < len(nums) {
-			c["column"] = encode(nums[i+1])
+			c["column"] = nums[i+1]
 		}
 		cursors = append(cursors, c)
 	}
@@ -1299,6 +1532,11 @@ func (w *cupsWS) handleReply(raw []byte) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return
 	}
+	if w.code {
+		if idf, ok := obj["id"].(float64); ok && w.answerCode(int64(idf), obj, nil) {
+			return // the reply to a call of the text channel
+		}
+	}
 	// A reply to one of our cursor RPCs (ok or error) frees a slot in the
 	// ack gate and wakes the puller. Keepalive and handshake replies carry
 	// ids too but are not in dataIDs, so they're left alone.
@@ -1319,6 +1557,12 @@ func (w *cupsWS) handleReply(raw []byte) {
 		if n := w.stats.rpcErrors.Add(1); n == 1 || n%100 == 0 {
 			utils.Debugf("[CUPS] room %s turned down a message (%d so far): %v", shortRoom(w.roomUUID), n, e)
 		}
+		if b := w.budget; b != nil {
+			if code, _ := e.(map[string]interface{})["code"].(float64); code == 429 {
+				d := b.refused(time.Now())
+				utils.Debugf("[CUPS] сервер отказал этому адресу в запросах (429): комнаты ждут ещё %.0f с", d.Seconds())
+			}
+		}
 		return
 	}
 	push, ok := obj["push"].(map[string]interface{})
@@ -1328,6 +1572,10 @@ func (w *cupsWS) handleReply(raw []byte) {
 	pub, _ := push["pub"].(map[string]interface{})
 	data, _ := pub["data"].(map[string]interface{})
 	if data == nil {
+		return
+	}
+	if t, _ := data["type"].(string); w.code && (t == "code_update" || t == "room_update") {
+		w.readCode(data)
 		return
 	}
 	if t, _ := data["type"].(string); t != "cursors_update" {
@@ -1361,15 +1609,14 @@ func (w *cupsWS) handleReply(raw []byte) {
 		nums = append(nums, row, col)
 	}
 	width := bytesPerNumber
-	// The first coordinate begins with the nonzero chunk length. In the
-	// original six-byte format it is therefore at least 1<<32 (= 2*stripedCursorMarker).
-	if w.framed && nums[0] >= stripedCursorMarker && nums[0] < 2*stripedCursorMarker {
+	if w.framed {
+		// Striped wire: two bytes per coordinate, none above the limit a
+		// sender of this wire keeps to. Anything else is not ours.
 		width = stripedBytesPerNumber
-		for i, v := range nums {
-			if v < stripedCursorMarker || v >= 2*stripedCursorMarker {
+		for _, v := range nums {
+			if v > cursorNumberMax {
 				return
 			}
-			nums[i] = (v - stripedCursorMarker) >> stripedCursorShift
 		}
 	}
 	decoded := bytesFromNumbersWidth(nums, width)
@@ -1382,15 +1629,6 @@ func (w *cupsWS) handleReply(raw []byte) {
 		return
 	}
 	if dataLen == 0 {
-		if width == stripedBytesPerNumber && len(decoded) == 4 {
-			switch binary.BigEndian.Uint16(decoded[2:]) {
-			case cursorProbeOffer:
-				w.cursorReply.Store(true)
-				w.compactCursors.Store(true)
-			case cursorProbeReply:
-				w.compactCursors.Store(true)
-			}
-		}
 		return
 	}
 	chunk := decoded[2 : 2+dataLen]
@@ -1513,7 +1751,11 @@ type CupsonlineTransport struct {
 	// striped: the rooms are the lanes of a stripe (the list says so, or an
 	// exit creates new rooms); otherwise frames go round-robin, the old wire.
 	striped bool
-	stripe  atomic.Pointer[transport.StripedTransport]
+	// code: the rooms carry the tunnel in their text (code.go). A stripe too.
+	code   bool
+	stripe atomic.Pointer[transport.StripedTransport]
+	// budget is the requests this node may make, one for all its rooms.
+	budget *rpcBudget
 
 	// roomList is the packed list of the rooms this transport keeps
 	// channels to, as clients need it in --url; "" until Start got them.
@@ -1572,9 +1814,13 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	// Both roles accept a room list: the client always needs one, and an
 	// exit node given one re-joins those rooms instead of creating new
 	// ones, so a restart doesn't hand the phone a new string every time.
-	t.roomIDs, t.striped = parseRooms(rawURL)
+	t.roomIDs, t.striped, t.code = parseRoomsText(rawURL)
 	if len(t.roomIDs) == 0 && !isClient {
 		t.striped = stripeNewRooms()
+		// CUPS_CODE=1: the new rooms carry the tunnel in their text (code.go).
+		// Off until the wire has been measured live on its own; a list of
+		// that kind says so itself, whatever this says.
+		t.code = t.striped && os.Getenv("CUPS_CODE") == "1"
 	}
 	if isClient && len(t.roomIDs) == 0 {
 		t.clientErr = fmt.Errorf("client mode: --url must contain base64 room list")
@@ -1604,6 +1850,10 @@ func (t *CupsonlineTransport) Start() error {
 	if t.ctx.Err() != nil {
 		return errStopped
 	}
+	t.budget = newRPCBudget(t.config.RPCRate)
+	if t.code {
+		t.budget = newCodeBudget(t.config.RPCRate)
+	}
 
 	joinedAt := time.Now()
 	wss := make([]*cupsWS, len(slots))
@@ -1620,7 +1870,15 @@ func (t *CupsonlineTransport) Start() error {
 			wake:        make(chan struct{}, 1),
 			window:      t.config.SendWindow,
 			framed:      t.striped,
+			budget:      t.budget,
 			stats:       &channelStats{idx: i, roomUUID: s.id},
+		}
+		if t.code {
+			// One text, one writer: the exit the even rooms, the client the odd.
+			// The budget stays: a call of the text channel is a request like
+			// any other on the server's count for this address.
+			ws.code = true
+			ws.writer = (i%2 == 0) != t.isClient
 		}
 		// Command ids 1 and 2 are connect and subscribe.
 		ws.rpcID.Store(2)
@@ -1704,11 +1962,20 @@ func (t *CupsonlineTransport) enterRooms() ([]roomSlot, error) {
 		ids[i] = a.roomUUID
 	}
 	fmt.Printf("\n=== COPY THIS TO CLIENT ===\n")
-	fmt.Printf("%s\n", transport.PackRooms(ids, t.striped))
+	fmt.Printf("%s\n", t.packRooms(ids))
 	fmt.Printf("===========================\n")
 	fmt.Printf("Save it and pass it back as --url to reuse these rooms after a restart.\n\n")
 	t.setRoomList(ids)
 	return slots, nil
+}
+
+// packRooms is the room list as clients need it: in the format of the wire
+// this node runs over the rooms.
+func (t *CupsonlineTransport) packRooms(ids []string) string {
+	if t.code {
+		return transport.PackTextRooms(ids)
+	}
+	return transport.PackRooms(ids, t.striped)
 }
 
 // RoomList is the packed list of the rooms this transport keeps channels
@@ -1729,7 +1996,7 @@ func (t *CupsonlineTransport) OnRoomList(f func(packed string)) {
 }
 
 func (t *CupsonlineTransport) setRoomList(ids []string) {
-	packed := transport.PackRooms(ids, t.striped)
+	packed := t.packRooms(ids)
 	t.roomsMu.Lock()
 	changed := packed != t.roomList
 	t.roomList = packed

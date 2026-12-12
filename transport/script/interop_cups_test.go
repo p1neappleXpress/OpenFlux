@@ -25,6 +25,12 @@ import (
 // that relays cursor updates to everyone in a room), enough to run the native
 // transport and the JS port against each other. The same shape as the native
 // package's own fake, which lives in its tests and cannot be imported.
+//
+// With limits set it keeps the rules of the live server (measured 08.12.2026):
+// a call with more than maxCursors cursors, or a coordinate over cursorMax,
+// is answered and the room deleted - every call to it after that is refused -
+// and requests beyond cupsFakeRate a second are answered 429. violations
+// counts the first kind: a transport that keeps to the rules leaves it at 0.
 type cupsFake struct {
 	srv *httptest.Server
 
@@ -33,6 +39,53 @@ type cupsFake struct {
 	rooms   map[string]bool
 	subs    map[string]map[*cupsFakeConn]bool
 	created int
+
+	limits     bool
+	violations int
+	gone       map[string]bool
+	reqs       []time.Time
+}
+
+const (
+	maxCursors    = 128
+	cursorMax     = 65535
+	cupsFakeQuota = 40 // requests a second: two nodes, each on a budget of 15
+)
+
+// takeRequest is whether a request is within the fake's quota, as the server
+// keeps one per address.
+func (f *cupsFake) takeRequest() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	kept := f.reqs[:0]
+	for _, at := range f.reqs {
+		if now.Sub(at) < time.Second {
+			kept = append(kept, at)
+		}
+	}
+	f.reqs = kept
+	if len(kept) >= cupsFakeQuota {
+		return false
+	}
+	f.reqs = append(f.reqs, now)
+	return true
+}
+
+func (f *cupsFake) violationCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.violations
+}
+
+// breakRule notes that a call broke a rule and deletes the room it was for.
+func (f *cupsFake) breakRule(room string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.violations++
+	f.gone[room] = true
+	delete(f.rooms, room)
+	delete(f.subs, room)
 }
 
 type cupsFakeConn struct {
@@ -54,7 +107,7 @@ func randUUID() string {
 
 func newCupsFake(t *testing.T) *cupsFake {
 	t.Helper()
-	f := &cupsFake{users: map[string]string{}, rooms: map[string]bool{}, subs: map[string]map[*cupsFakeConn]bool{}}
+	f := &cupsFake{users: map[string]string{}, rooms: map[string]bool{}, subs: map[string]map[*cupsFakeConn]bool{}, gone: map[string]bool{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/live-coding/", f.page)
 	mux.HandleFunc("/sub/", f.subToken)
@@ -176,7 +229,24 @@ func (f *cupsFake) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 			c.send(fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.ID))
 		case cmd.RPC != nil:
+			if f.limits && !f.takeRequest() {
+				c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"The allowed number of requests has been exceeded"}}`, cmd.ID))
+				continue
+			}
 			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
+			if f.limits && cmd.RPC.Method == "shared_editor_change_cursors" {
+				d := cmd.RPC.Data
+				f.mu.Lock()
+				deleted := f.gone[d.Room]
+				f.mu.Unlock()
+				if deleted {
+					c.send(fmt.Sprintf(`{"id":%d,"error":{"code":403,"message":"Нет доступа для изменения данной комнаты"}}`, cmd.ID))
+					continue
+				}
+				if len(d.Cursors) > maxCursors {
+					f.breakRule(d.Room)
+				}
+			}
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				cursors := make([]any, len(d.Cursors))
 				ok := true
@@ -187,6 +257,9 @@ func (f *cupsFake) centrifugo(w http.ResponseWriter, r *http.Request) {
 						c.send(fmt.Sprintf(`{"id":%d,"error":{"code":400,"message":"column must be a number"}}`, cmd.ID))
 						ok = false
 						break
+					}
+					if f.limits && (row > cursorMax || col > cursorMax) {
+						f.breakRule(d.Room)
 					}
 					cursors[i] = map[string]any{"row": row, "column": col}
 				}
@@ -287,6 +360,11 @@ func waitConnected(t *testing.T, name string, tr transport.Transport, within tim
 	t.Fatalf("%s never connected", name)
 }
 
+// cupsInteropWindow is how long deliver has. On the striped wire a node gets
+// 15 requests a second of one stripe piece (486 bytes) each, and the re-sends
+// below share that: about 7 KB/s, less while packets are missing.
+const cupsInteropWindow = 150 * time.Second
+
 // deliver sends the packets and keeps re-sending the ones the other side has
 // not got yet until all have arrived: the channel is pub/sub with no history,
 // so a packet sent into a room the peer has not subscribed to yet is gone, as
@@ -325,6 +403,7 @@ func deliver(t *testing.T, from transport.Transport, to *collector, pkts [][]byt
 // given that list talks to it both ways.
 func TestInteropCupsJSExitNativeClient(t *testing.T) {
 	fake := newCupsFake(t)
+	fake.limits = true // a JS exit's rooms are a striped list
 	exit := jsCups(t, fake, "", true)
 	listCh := make(chan string, 4)
 	exit.OnRoomList(func(p string) { listCh <- p })
@@ -359,8 +438,11 @@ func TestInteropCupsJSExitNativeClient(t *testing.T) {
 	waitConnected(t, "JS exit", exit, 20*time.Second)
 
 	up, down := testPackets(21, 'u'), testPackets(21, 'd')
-	deliver(t, client, exitGot, up, 60*time.Second)
-	deliver(t, exit, clientGot, down, 60*time.Second)
+	deliver(t, client, exitGot, up, cupsInteropWindow)
+	deliver(t, exit, clientGot, down, cupsInteropWindow)
+	if n := fake.violationCount(); n != 0 {
+		t.Fatalf("the transports broke the server's rules %d times", n)
+	}
 }
 
 // A native exit's rooms, joined by a JS client, on both wires: the striped
@@ -371,6 +453,9 @@ func TestInteropCupsNativeExitJSClient(t *testing.T) {
 		t.Run("stripe"+stripe, func(t *testing.T) {
 			fake := newCupsFake(t)
 			t.Setenv("CUPS_STRIPE", stripe)
+			// The striped wire is checked against the live server's rules; the
+			// old one cannot keep them, and is dead on the live server.
+			fake.limits = stripe == "1"
 			exit := cupsonline.NewCupsonlineTransport("", transport.DefaultConfig(), false)
 			listCh := make(chan string, 4)
 			exit.OnRoomList(func(p string) { listCh <- p })
@@ -401,8 +486,15 @@ func TestInteropCupsNativeExitJSClient(t *testing.T) {
 			waitConnected(t, "JS client", client, 20*time.Second)
 
 			up, down := testPackets(21, 'U'), testPackets(21, 'D')
-			deliver(t, client, exitGot, up, 60*time.Second)
-			deliver(t, exit, clientGot, down, 60*time.Second)
+			within := 60 * time.Second
+			if fake.limits {
+				within = cupsInteropWindow
+			}
+			deliver(t, client, exitGot, up, within)
+			deliver(t, exit, clientGot, down, within)
+			if n := fake.violationCount(); n != 0 {
+				t.Fatalf("the transports broke the server's rules %d times", n)
+			}
 		})
 	}
 }

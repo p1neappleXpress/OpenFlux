@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -43,11 +44,39 @@ type fakeCups struct {
 	created              int
 	maxCursors           int
 	roundWideCoordinates bool
-	jitterCursors        bool
+	// violations counts calls the live server has the room deleted for (see
+	// maxCursorsPerCall); the room is closed the same way here.
+	violations int
+	// oldServer relays anything, the way cups did before its limits (see
+	// newLiveCups).
+	oldServer bool
+	// quota is how many requests the live server takes from one address a
+	// minute (0: as many as it gets). Over it every request is answered 429,
+	// and goes on being refused for quotaBlock. refusedN counts them.
+	quota     int
+	reqs      []time.Time
+	blockTill time.Time
+	refusedN  int
 	// dropEvery > 0 swallows every dropEvery-th cursor update instead of
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
 	relayed   int
+
+	// The text channel (code.go): the room's text, its version, and the
+	// largest client message the server takes (0: any) - over it the socket
+	// is closed, as the live server does over 65536 bytes. codeCalls counts
+	// the text changes; codeEvery drops that many change_code calls (they
+	// are answered, but nothing is relayed), for the loss tests;
+	// codeRefuseEvery answers that many change_code calls 429, as the live
+	// server does once the address has spent its requests.
+	codes           map[string]string
+	versions        map[string]int
+	maxFrame        int
+	codeCalls       int
+	codeData        int
+	codeEvery       int
+	codeRelayed     int
+	codeRefuseEvery int
 }
 
 type fakeConn struct {
@@ -65,10 +94,13 @@ func newFakeCups(t *testing.T) *fakeCups {
 	f := &fakeCups{
 		users:     map[string]string{},
 		rooms:     map[string]bool{},
+		codes:     map[string]string{},
+		versions:  map[string]int{},
 		subs:      map[string]map[*fakeConn]bool{},
 		conns:     map[*fakeConn]bool{},
 		pageHits:  map[string]int{},
 		failPages: map[string]int{},
+		oldServer: true,
 	}
 	// These tests drive the round-robin wire; stripe_test.go turns the
 	// stripe back on for its own.
@@ -90,6 +122,16 @@ func newFakeCups(t *testing.T) *fakeCups {
 		f.mu.Unlock()
 		f.srv.Close()
 	})
+	return f
+}
+
+// newLiveCups is the server as it has been since its cursor limits
+// (08.12.2026): a call over them costs the room. The striped wire keeps to
+// them; the old six-byte one is over them, so it only reaches the server
+// from before, newFakeCups.
+func newLiveCups(t *testing.T) *fakeCups {
+	f := newFakeCups(t)
+	f.oldServer = false
 	return f
 }
 
@@ -191,6 +233,12 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 		if string(raw) == "{}" {
 			continue
 		}
+		f.mu.Lock()
+		tooBig := f.maxFrame > 0 && len(raw) > f.maxFrame
+		f.mu.Unlock()
+		if tooBig {
+			return // the live server hangs up on a client message over its limit
+		}
 		var cmd struct {
 			ID        int `json:"id"`
 			Connect   any `json:"connect"`
@@ -204,8 +252,9 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 						Row    json.Number `json:"row"`
 						Column json.Number `json:"column"`
 					} `json:"cursors"`
-					Room string `json:"room"`
-					User string `json:"user"`
+					Diff json.RawMessage `json:"diff"`
+					Room string          `json:"room"`
+					User string          `json:"user"`
 				} `json:"data"`
 			} `json:"rpc"`
 		}
@@ -232,13 +281,62 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 			c.send(fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.ID))
 		case cmd.RPC != nil:
+			f.mu.Lock()
+			refuse := false
+			if f.quota > 0 {
+				now := time.Now()
+				if now.Before(f.blockTill) {
+					refuse = true
+				} else {
+					if !f.blockTill.IsZero() {
+						f.blockTill, f.reqs = time.Time{}, nil
+					}
+					for len(f.reqs) > 0 && now.Sub(f.reqs[0]) > quotaWindow {
+						f.reqs = f.reqs[1:]
+					}
+					f.reqs = append(f.reqs, now)
+					if len(f.reqs) > f.quota {
+						refuse = true
+						f.blockTill = now.Add(quotaBlock)
+					}
+				}
+			}
+			if refuse {
+				f.refusedN++
+			}
+			f.mu.Unlock()
+			if refuse {
+				c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"Превышено допустимое число отправок запроса."}}`, cmd.ID))
+				continue
+			}
+			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_room_info" {
+				f.mu.Lock()
+				code, version := f.codes[d.Room], f.versions[d.Room]
+				f.mu.Unlock()
+				c.send(fmt.Sprintf(`{"id":%d,"rpc":{"data":%s}}`, cmd.ID, codeJSON(d.Room, code, version)))
+				continue
+			}
+			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_code" {
+				f.changeCode(c, cmd.ID, d.Room, d.Diff)
+				continue
+			}
 			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				f.mu.Lock()
 				roundCoordinates := f.roundWideCoordinates
-				jitterCursors := f.jitterCursors
+				gone := f.violations > 0 && !f.rooms[d.Room]
+				limits := !f.oldServer
 				f.mu.Unlock()
+				if gone {
+					// The live server: the room is deleted, and every call
+					// of it from then on is refused.
+					c.send(fmt.Sprintf(`{"id":%d,"error":{"code":403,"message":"Нет доступа для изменения данной комнаты"}}`, cmd.ID))
+					continue
+				}
 				cursors := make([]any, len(d.Cursors))
+				// Over the live server's limits a call is still answered and
+				// the room deleted: nothing is relayed, the room is closed.
+				over := limits && len(d.Cursors) > maxCursorsPerCall
 				for i, cur := range d.Cursors {
 					row, errR := cur.Row.Int64()
 					col, errC := cur.Column.Int64()
@@ -247,15 +345,21 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 						cursors = nil
 						break
 					}
+					if limits && (row < 0 || col < 0 || row > cursorNumberMax || col > cursorNumberMax) {
+						over = true
+					}
 					if roundCoordinates {
 						row, col = int64(float32(row)), int64(float32(col))
 					}
-					if jitterCursors && i > 0 {
-						// Deterministic signed jitter spanning [-10000, +10000].
-						row += int64((i*7919)%20001) - 10000
-						col += int64((i*104729)%20001) - 10000
-					}
 					cursors[i] = map[string]any{"row": row, "column": col}
+				}
+				if over {
+					f.mu.Lock()
+					f.violations++
+					f.rooms[d.Room] = false
+					delete(f.subs, d.Room)
+					f.mu.Unlock()
+					cursors = nil
 				}
 				if cursors != nil {
 					f.relay(d.Room, d.User, cursors)
@@ -263,6 +367,107 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// codeJSON is what the live server answers a text change and a room_info
+// with, and what it publishes as code_update.
+func codeJSON(room, code string, version int) string {
+	b, _ := json.Marshal(map[string]any{"uuid": room, "code": code, "version": version, "language": nil})
+	return string(b)
+}
+
+// changeCode is the live server's shared_editor_change_code: the patch is a
+// string in diff-match-patch's text form and has to name the text it
+// replaces; the new text is published to the room, the writer included, and
+// comes back in the reply.
+func (f *fakeCups) changeCode(c *fakeConn, id int, room string, diff json.RawMessage) {
+	if len(diff) == 0 || diff[0] != '"' {
+		c.send(fmt.Sprintf(`{"id":%d,"error":{"code":400,"message":"[ErrorDetail(string='Not a valid string.', code='invalid')]"}}`, id))
+		return
+	}
+	var text string
+	_ = json.Unmarshal(diff, &text)
+	f.mu.Lock()
+	code, version := f.codes[room], f.versions[room]
+	f.codeCalls++
+	// Only a call that carries more than it replaces loses anything: the
+	// acks between are calls too, and mostly far more numerous.
+	if len(text) > len(code)+64 {
+		f.codeData++
+	}
+	drop := f.codeEvery > 0 && f.codeData%f.codeEvery == 0
+	if refuse := f.codeRefuseEvery > 0 && f.codeCalls%f.codeRefuseEvery == 0; refuse {
+		f.refusedN++
+		f.mu.Unlock()
+		c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"Превышено допустимое число отправок запроса."}}`, id))
+		return
+	}
+	new, applies := fakeApplyPatch(code, text)
+	if applies {
+		version++
+		f.codes[room], f.versions[room] = new, version
+		if !drop {
+			f.codeRelayed++
+			f.publishCode(room, new, version)
+		}
+	}
+	f.mu.Unlock()
+	if !applies {
+		c.send(fmt.Sprintf(`{"id":%d,"error":{"code":400,"message":"patch does not apply"}}`, id))
+		return
+	}
+	c.send(fmt.Sprintf(`{"id":%d,"rpc":{"data":%s}}`, id, codeJSON(room, new, version)))
+}
+
+// publishCode hands the room's text to everyone in it, as code_update.
+func (f *fakeCups) publishCode(room, code string, version int) {
+	push, _ := json.Marshal(map[string]any{"push": map[string]any{
+		"channel": "$shared_editor:room-" + room,
+		"pub": map[string]any{"data": map[string]any{
+			"type":    "code_update",
+			"payload": json.RawMessage(codeJSON(room, code, version)),
+		}},
+	}})
+	msg := string(push)
+	if f.pack {
+		msg = "{}\n" + msg
+	}
+	for c := range f.subs[room] {
+		c.send(msg)
+	}
+}
+
+// fakeApplyPatch reads the patch text the transport writes (patchReplace):
+// the header, the lines of the text removed and of the text added. It takes
+// only when the text removed is what the room has now, as the live server's
+// patch_apply does.
+func fakeApplyPatch(code, diff string) (string, bool) {
+	lines := strings.Split(strings.TrimSuffix(diff, "\n"), "\n")
+	if len(lines) < 1 || !strings.HasPrefix(lines[0], "@@ ") {
+		return "", false
+	}
+	var old, next strings.Builder
+	for _, l := range lines[1:] {
+		if l == "" {
+			continue
+		}
+		text, err := url.PathUnescape(l[1:])
+		if err != nil {
+			return "", false
+		}
+		switch l[0] {
+		case '-':
+			old.WriteString(text)
+		case '+':
+			next.WriteString(text)
+		case ' ':
+			old.WriteString(text)
+			next.WriteString(text)
+		default:
+			return "", false
+		}
+	}
+	return next.String(), old.String() == code
 }
 
 // relay hands a cursor update to everyone in the room, the sender included,
@@ -355,7 +560,38 @@ func fastConfig() CupsonlineConfig {
 	c.WSHandshakeTimeout = 2 * time.Second
 	c.StatsInterval = time.Hour
 	c.SendInterval = 0 // no throttling against the in-process fake
+	c.RPCInterval = 2 * time.Millisecond
+	c.AckInterval = 5 * time.Millisecond
+	c.RPCRate = -1 // the fake takes everything, unless a test gives it a quota
 	return c
+}
+
+// quotaWindow and quotaBlock shape the request quota: so many requests a
+// minute from one address, then a refusal to everything for a while.
+const (
+	quotaWindow = time.Minute
+	quotaBlock  = 30 * time.Second
+)
+
+// refused reports how many requests the server answered 429.
+func (f *fakeCups) refused() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.refusedN
+}
+
+// violated reports how many calls the live server has a room deleted for,
+// and maxCursorsSeen the most cursors any one call carried.
+func (f *fakeCups) violated() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.violations
+}
+
+func (f *fakeCups) maxCursorsSeen() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxCursors
 }
 
 type peer struct {

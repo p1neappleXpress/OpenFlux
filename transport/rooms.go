@@ -37,7 +37,8 @@ func PackRooms(ids []string, striped bool) string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// UnpackRooms reads a list PackRooms made, either format.
+// UnpackRooms reads a list PackRooms made, any of the formats: a list of the
+// third is a stripe as well (see PackTextRooms).
 func UnpackRooms(s string) (ids []string, striped bool, err error) {
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
@@ -48,7 +49,7 @@ func UnpackRooms(s string) (ids []string, striped bool, err error) {
 		if err := json.Unmarshal(raw, &v); err != nil {
 			return nil, false, err
 		}
-		if v.V != stripedRoomsVersion || len(v.Rooms) == 0 {
+		if (v.V != stripedRoomsVersion && v.V != textRoomsVersion) || len(v.Rooms) == 0 {
 			return nil, false, errors.New("room list: unknown format")
 		}
 		return v.Rooms, true, nil
@@ -57,4 +58,28 @@ func UnpackRooms(s string) (ids []string, striped bool, err error) {
 		return nil, false, err
 	}
 	return ids, false, nil
+}
+
+// textRoomsVersion marks a room list of the third format, {"v":3,"rooms":[...]}:
+// a stripe whose lanes carry in the rooms' text, where the rooms have a text
+// to carry in (cups.online's shared editor) and one member writes each room.
+// A build from before it fails to parse the list rather than writing into
+// rooms the other end does not read.
+const textRoomsVersion = 3
+
+// PackTextRooms is PackRooms for the third format.
+func PackTextRooms(ids []string) string {
+	raw, _ := json.Marshal(roomListV2{V: textRoomsVersion, Rooms: ids})
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// TextRooms says whether a packed room list is in the third format: false
+// for every other, and for what is not a list at all.
+func TextRooms(s string) bool {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return false
+	}
+	var v roomListV2
+	return json.Unmarshal(raw, &v) == nil && v.V == textRoomsVersion
 }
