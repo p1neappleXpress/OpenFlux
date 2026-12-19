@@ -571,6 +571,16 @@ everything in 0.7.0, plus the fixes below.
   carriers and the packet flow stay up. `--script-update-channel` selects `stable` or `nightly`. Off by
   default, so node behaviour is unchanged unless asked for.
 
+### Added
+
+- **iOS: the script-transport calls in the C API** (`mobile/ios/script.go`): `OpenFluxInspectTransport`,
+  `OpenFluxScriptSettings`, `OpenFluxScriptFingerprint`, `OpenFluxCompareScriptVersions`,
+  `OpenFluxOfficialScriptKey`, `OpenFluxScriptEngineAvailable`, `OpenFluxScriptEngineSelfTest`,
+  `OpenFluxCheckScriptUpdate`, `OpenFluxApplyScriptUpdate` and `OpenFluxRollbackScript` - the gomobile calls
+  Android has, as thin wrappers, so the iOS app inspects, sets up and updates a signed transport through the
+  core like every other client. The engine was already linked into the iOS library; a profile runs an
+  installed transport through a Session spec of type `script`.
+
 ## [0.5.1] - 2026-10-11
 
 ### Fixed
