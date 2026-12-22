@@ -500,13 +500,27 @@ func (s *StripedTransport) send(data []byte, urgent bool) error {
 	return nil
 }
 
-// Backlog is how many bytes of frames still wait in the send queue (Backlogged).
+// Backlog is how many bytes of frames still wait in the send queue or are
+// currently in flight across the lanes (Backlogged). Including in-flight
+// pieces lets BatchedTransport detect active downloads on SFU carriers
+// (Telemost) where frames leave the local queue quickly and sit in flight.
 func (s *StripedTransport) Backlog() int {
 	q := &s.snd
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.queueBytes
+	inFlight := 0
+	for _, f := range q.laneFly {
+		if f > 0 {
+			inFlight += f
+		}
+	}
+	return q.queueBytes + inFlight*q.piece()
 }
+
+// CheapBytes reports true for high-bandwidth FEC-protected stripes (such as
+// Telemost) where spending 30%+ CPU running default-level zstd on mostly
+// incompressible TLS traffic hurts throughput more than the small savings.
+func (s *StripedTransport) CheapBytes() bool { return s.fecOn }
 
 // eligible reports whether lane i may carry stripe traffic now: connected,
 // and watched by the far side (or, before the far side has said what it
@@ -2143,7 +2157,22 @@ func (s *StripedTransport) ackPeriod() time.Duration {
 func (s *StripedTransport) SetBatchHint(n int) { s.batchHint = n }
 
 // PreferredBatchBytes implements BatchSizeHinter (0: no preference).
-func (s *StripedTransport) PreferredBatchBytes() int { return s.batchHint }
+// PreferredBatchBytes returns the carrier's batch target (BatchSizeHinter).
+// When FEC is enabled and no explicit hint was set, align batches to 6 full
+// FEC pieces (minus AES-GCM/batch framing overhead) so we do not emit a
+// half-empty 7th RTP packet on every batch.
+func (s *StripedTransport) PreferredBatchBytes() int {
+	if s.batchHint > 0 {
+		return s.batchHint
+	}
+	if s.fecOn {
+		p := s.snd.piece()
+		if aligned := 6*p - 32; aligned > 1024 {
+			return aligned
+		}
+	}
+	return 0
+}
 
 func (q *sender) cTarget() time.Duration {
 	if q.codelTarget > 0 {
