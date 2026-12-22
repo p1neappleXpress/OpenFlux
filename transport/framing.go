@@ -172,15 +172,20 @@ func encodeBatchGated(pkts [][]byte, g *compressGate) []byte {
 	if g != nil && g.cheapBytes {
 		enc = zstdEncFast
 	}
-	compressed := enc.EncodeAll(framed, nil)
-	g.result(len(framed), len(compressed))
-	if len(compressed) < len(framed) && (g == nil || !g.cheapBytes || len(compressed)+len(framed)/gateCheapSaving < len(framed)) {
+	// Reserve 2 bytes at the front of a pooled buffer so a winning compressed
+	// frame is returned directly without an extra allocation/copy, and a
+	// losing probe returns its scratch buffer to the pool cleanly.
+	zBuf := getBuf(2 + len(framed))
+	zBuf[0] = batchFormatVersion
+	zBuf[1] = batchFlagZstd
+	zOut := enc.EncodeAll(framed, zBuf[:2])
+	compLen := len(zOut) - 2
+	g.result(len(framed), compLen)
+	if compLen < len(framed) && (g == nil || !g.cheapBytes || compLen+len(framed)/gateCheapSaving < len(framed)) {
 		putBuf(out)
-		z := make([]byte, 2, 2+len(compressed))
-		z[0] = batchFormatVersion
-		z[1] = batchFlagZstd
-		return append(z, compressed...)
+		return zOut
 	}
+	putBuf(zOut)
 	return out
 }
 

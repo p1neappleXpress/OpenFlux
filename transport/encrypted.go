@@ -72,8 +72,10 @@ type EncryptedTransport struct {
 	ring *keyRing
 
 	seenMu    sync.Mutex
-	seen      map[string]struct{}
-	seenOrder []string
+	seen      map[[12]byte]struct{}
+	seenRing  [maxSeenNonces][12]byte
+	seenPos   int
+	seenCount int
 
 	// Diagnostic counters.
 	sendOK     atomic.Uint64
@@ -146,7 +148,7 @@ func NewEncryptedTransport(inner Transport, secret, context string, exitNode boo
 		return nil, err
 	}
 	st.keys = []*contextKeys{k}
-	return &EncryptedTransport{Transport: inner, ring: &keyRing{keyStore: st}, seen: make(map[string]struct{})}, nil
+	return &EncryptedTransport{Transport: inner, ring: &keyRing{keyStore: st}, seen: make(map[[12]byte]struct{}, maxSeenNonces)}, nil
 }
 
 // SharingKeys returns an EncryptedTransport over inner that shares e's
@@ -163,7 +165,7 @@ func (e *EncryptedTransport) SharingKeys(inner Transport) *EncryptedTransport {
 		r.siblings = []*keyRing{e.ring}
 		e.ring.mu.Unlock()
 	}
-	return &EncryptedTransport{Transport: inner, ring: r, seen: make(map[string]struct{})}
+	return &EncryptedTransport{Transport: inner, ring: r, seen: make(map[[12]byte]struct{}, maxSeenNonces)}
 }
 
 // SetAlternateContexts sets the contexts the peer may derive its keys from
@@ -621,19 +623,21 @@ func frameHint(p []byte) string {
 }
 
 func (e *EncryptedTransport) rememberNonce(nonce []byte) bool {
-	key := string(nonce)
+	var key [12]byte
+	copy(key[:], nonce)
 	e.seenMu.Lock()
 	defer e.seenMu.Unlock()
 	if _, exists := e.seen[key]; exists {
 		return false
 	}
-	e.seen[key] = struct{}{}
-	e.seenOrder = append(e.seenOrder, key)
-	if len(e.seenOrder) > maxSeenNonces {
-		oldest := e.seenOrder[0]
-		e.seenOrder = e.seenOrder[1:]
-		delete(e.seen, oldest)
+	if e.seenCount == maxSeenNonces {
+		delete(e.seen, e.seenRing[e.seenPos])
+	} else {
+		e.seenCount++
 	}
+	e.seenRing[e.seenPos] = key
+	e.seenPos = (e.seenPos + 1) % maxSeenNonces
+	e.seen[key] = struct{}{}
 	return true
 }
 
