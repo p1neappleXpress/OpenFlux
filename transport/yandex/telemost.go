@@ -1818,7 +1818,20 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 		// phone) is made up by the next frames instead of piling up until
 		// the tick overruns and the ticker drops ticks - which cut a lane
 		// well below its clock's rate.
+		// Group micro-sleeps to >= 2ms steps so OS timer granularity (1ms on
+		// Windows with timeBeginPeriod, ~1ms on virtualized Linux) does not
+		// overshoot 10ms ticks while still spreading packets smoothly for SFU.
+		const minPaceStep = 2 * time.Millisecond
+		paceGroup := 1
 		gap := frameInterval / time.Duration(len(frames))
+		if publishPace && len(frames) > 1 && gap < minPaceStep {
+			slots := int(frameInterval / minPaceStep)
+			if slots < 1 {
+				slots = 1
+			}
+			paceGroup = (len(frames) + slots - 1) / slots
+			gap = frameInterval / time.Duration((len(frames)+paceGroup-1)/paceGroup)
+		}
 		tickStart := time.Now()
 		if t.shareCodecMime == webrtc.MimeTypeVP8 && vp8FrameMode != "kf" {
 			ts := t.nextShareTS()
@@ -1832,8 +1845,9 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 			isKF := sent%publishFPS == 0
 			for i, payload := range frames {
-				if i > 0 && publishPace {
-					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+				if i > 0 && publishPace && i%paceGroup == 0 {
+					slot := i / paceGroup
+					if d := time.Until(tickStart.Add(time.Duration(slot) * gap)); d > 0 {
 						time.Sleep(d)
 					}
 				}
@@ -1850,8 +1864,9 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		} else {
 			for i, payload := range frames {
-				if i > 0 && publishPace {
-					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+				if i > 0 && publishPace && i%paceGroup == 0 {
+					slot := i / paceGroup
+					if d := time.Until(tickStart.Add(time.Duration(slot) * gap)); d > 0 {
 						time.Sleep(d)
 					}
 				}
