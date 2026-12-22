@@ -69,10 +69,14 @@ func fecFits(piece int) bool {
 	return piece <= 2*fecPieceBytes
 }
 
-// GF(256) with the polynomial x^8+x^4+x^3+x^2+1: tables of the powers of 2.
+// GF(256) with the polynomial x^8+x^4+x^3+x^2+1: tables of the powers of 2
+// plus a 64 KiB full multiplication table (each multiplier's 256-byte row
+// fits in L1 cache, turning per-byte GF multiply-XOR into a single branchless
+// lookup).
 var (
-	gfExp [512]byte
-	gfLog [256]byte
+	gfExp      [512]byte
+	gfLog      [256]byte
+	gfMulTable [256][256]byte
 )
 
 func init() {
@@ -87,14 +91,15 @@ func init() {
 	for i := 255; i < 512; i++ {
 		gfExp[i] = gfExp[i-255]
 	}
+	for c := 1; c < 256; c++ {
+		lc := int(gfLog[c])
+		for b := 1; b < 256; b++ {
+			gfMulTable[c][b] = gfExp[lc+int(gfLog[b])]
+		}
+	}
 }
 
-func gfMul(a, b byte) byte {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	return gfExp[int(gfLog[a])+int(gfLog[b])]
-}
+func gfMul(a, b byte) byte { return gfMulTable[a][b] }
 
 func gfInv(a byte) byte { return gfExp[255-int(gfLog[a])] }
 
@@ -102,32 +107,72 @@ func gfInv(a byte) byte { return gfExp[255-int(gfLog[a])] }
 // GF(256), every square part of which is invertible.
 func fecCoef(j, i int) byte { return gfInv(byte(j) ^ byte(fecMaxParity+i)) }
 
-// fecMulXor adds c times src to dst.
+// fecMulXor adds c times src to dst using the branchless L1 multiplication
+// table with 8x unrolling.
 func fecMulXor(dst, src []byte, c byte) {
-	switch c {
-	case 0:
+	n := len(src)
+	if n == 0 || c == 0 {
 		return
-	case 1:
-		for i, b := range src {
-			dst[i] ^= b
+	}
+	dst = dst[:n]
+	if c == 1 {
+		i := 0
+		for ; i+7 < n; i += 8 {
+			dst[i] ^= src[i]
+			dst[i+1] ^= src[i+1]
+			dst[i+2] ^= src[i+2]
+			dst[i+3] ^= src[i+3]
+			dst[i+4] ^= src[i+4]
+			dst[i+5] ^= src[i+5]
+			dst[i+6] ^= src[i+6]
+			dst[i+7] ^= src[i+7]
+		}
+		for ; i < n; i++ {
+			dst[i] ^= src[i]
 		}
 		return
 	}
-	lc := int(gfLog[c])
-	for i, b := range src {
-		if b != 0 {
-			dst[i] ^= gfExp[lc+int(gfLog[b])]
-		}
+	tbl := &gfMulTable[c]
+	i := 0
+	for ; i+7 < n; i += 8 {
+		dst[i] ^= tbl[src[i]]
+		dst[i+1] ^= tbl[src[i+1]]
+		dst[i+2] ^= tbl[src[i+2]]
+		dst[i+3] ^= tbl[src[i+3]]
+		dst[i+4] ^= tbl[src[i+4]]
+		dst[i+5] ^= tbl[src[i+5]]
+		dst[i+6] ^= tbl[src[i+6]]
+		dst[i+7] ^= tbl[src[i+7]]
+	}
+	for ; i < n; i++ {
+		dst[i] ^= tbl[src[i]]
 	}
 }
 
-// fecScale multiplies dst by c.
+// fecScale multiplies dst by c using the branchless L1 multiplication table.
 func fecScale(dst []byte, c byte) {
-	lc := int(gfLog[c])
-	for i, b := range dst {
-		if b != 0 {
-			dst[i] = gfExp[lc+int(gfLog[b])]
-		}
+	n := len(dst)
+	if n == 0 || c == 1 {
+		return
+	}
+	if c == 0 {
+		clear(dst)
+		return
+	}
+	tbl := &gfMulTable[c]
+	i := 0
+	for ; i+7 < n; i += 8 {
+		dst[i] = tbl[dst[i]]
+		dst[i+1] = tbl[dst[i+1]]
+		dst[i+2] = tbl[dst[i+2]]
+		dst[i+3] = tbl[dst[i+3]]
+		dst[i+4] = tbl[dst[i+4]]
+		dst[i+5] = tbl[dst[i+5]]
+		dst[i+6] = tbl[dst[i+6]]
+		dst[i+7] = tbl[dst[i+7]]
+	}
+	for ; i < n; i++ {
+		dst[i] = tbl[dst[i]]
 	}
 }
 
