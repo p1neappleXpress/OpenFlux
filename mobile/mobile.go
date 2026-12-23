@@ -4,6 +4,7 @@
 package mobile
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -42,8 +43,9 @@ type packetClient struct {
 	running   bool
 	transport transport.Transport
 	packets   [][]byte
+	pktHead   int
 	logs      []string
-	// arrived is signalled when a packet is queued, for ReadTimeout.
+	// arrived is signalled when a packet is queued, for ReadTimeout/ReadBatch.
 	arrived chan struct{}
 }
 
@@ -101,6 +103,7 @@ func startPacket(build func() (transport.Transport, error)) string {
 	}
 	client.running = true
 	client.packets = nil
+	client.pktHead = 0
 	client.logs = nil
 	if client.arrived == nil {
 		client.arrived = make(chan struct{}, 1)
@@ -132,10 +135,17 @@ func startPacket(build func() (transport.Transport, error)) string {
 			client.mu.Unlock()
 			return
 		}
-		if len(client.packets) >= maxQueue {
-			client.packets = client.packets[1:]
+		if len(client.packets)-client.pktHead >= maxQueue {
+			client.packets[client.pktHead] = nil
+			client.pktHead++
 		}
 		client.packets = append(client.packets, packet)
+		if client.pktHead > 64 && client.pktHead*2 >= len(client.packets) {
+			n := copy(client.packets, client.packets[client.pktHead:])
+			clear(client.packets[n:])
+			client.packets = client.packets[:n]
+			client.pktHead = 0
+		}
 		arrived := client.arrived
 		client.mu.Unlock()
 		select {
@@ -241,7 +251,15 @@ func Stop() {
 	client.running = false
 	client.transport = nil
 	client.packets = nil
+	client.pktHead = 0
+	arrived := client.arrived
 	client.mu.Unlock()
+	if arrived != nil {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+	}
 	detachCaptcha()
 	CancelCaptcha()
 	setAuthProxy(nil)
@@ -277,12 +295,91 @@ func Send(packet []byte) string {
 func Read() []byte {
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	if len(client.packets) == 0 {
+	if client.pktHead >= len(client.packets) {
 		return nil
 	}
-	packet := client.packets[0]
-	client.packets = client.packets[1:]
+	packet := client.packets[client.pktHead]
+	client.packets[client.pktHead] = nil
+	client.pktHead++
+	if client.pktHead == len(client.packets) {
+		client.packets = client.packets[:0]
+		client.pktHead = 0
+	}
 	return packet
+}
+
+// ReadBatch drains up to maxBytes of queued IPv4 packets in a single JNI call
+// as [u16 BE len][packet]... frames, waiting up to timeoutMs for the first
+// packet so Android's TUN reader never busy-sleeps.
+func ReadBatch(maxBytes, timeoutMs int) []byte {
+	if b := drainBatchLocked(maxBytes); b != nil {
+		return b
+	}
+	client.mu.Lock()
+	arrived := client.arrived
+	running := client.running
+	client.mu.Unlock()
+	if !running || arrived == nil {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-arrived:
+		return drainBatchLocked(maxBytes)
+	case <-timer.C:
+		return nil
+	}
+}
+
+func drainBatchLocked(maxBytes int) []byte {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	avail := len(client.packets) - client.pktHead
+	if avail <= 0 {
+		return nil
+	}
+	if maxBytes < 2048 {
+		maxBytes = 2048
+	}
+	total := 0
+	count := 0
+	for i := client.pktHead; i < len(client.packets); i++ {
+		n := len(client.packets[i])
+		if n == 0 || n > 65535 {
+			continue
+		}
+		if count > 0 && total+2+n > maxBytes {
+			break
+		}
+		total += 2 + n
+		count++
+	}
+	if count == 0 {
+		client.packets = client.packets[:0]
+		client.pktHead = 0
+		return nil
+	}
+	out := make([]byte, total)
+	off := 0
+	taken := 0
+	for taken < count && client.pktHead < len(client.packets) {
+		p := client.packets[client.pktHead]
+		client.packets[client.pktHead] = nil
+		client.pktHead++
+		if len(p) == 0 || len(p) > 65535 {
+			continue
+		}
+		binary.BigEndian.PutUint16(out[off:off+2], uint16(len(p)))
+		copy(out[off+2:], p)
+		off += 2 + len(p)
+		taken++
+	}
+	if client.pktHead == len(client.packets) {
+		client.packets = client.packets[:0]
+		client.pktHead = 0
+	}
+	return out[:off]
 }
 
 // ReadTimeout is Read that waits up to timeoutMs for a packet, for callers

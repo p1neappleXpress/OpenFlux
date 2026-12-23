@@ -23,7 +23,7 @@ const (
 	batchQueueDepth      = 256 // At most 16 MiB of queued packet data.
 	defaultQueueKB       = 512 // queued data waits behind at most this much
 	ctrlQueueDepth       = 64  // control frames waiting for the carrier, see TrySend
-	defaultFastBytes     = 0   // see BatchedTransport.fastBytes: off unless asked
+	defaultFastBytes     = 256 // small packets (SYN/ACK/DNS) bypass bulk HoL on urgent-capable carriers; OPENFLUX_FAST_BYTES=0 disables
 	defaultStuckMs       = 3000
 
 	// How much data must be waiting for a small packet to go ahead of it (dataWaits).
@@ -145,6 +145,33 @@ func envInt(name string, def int) int {
 	return def
 }
 
+func envIntNonNeg(name string, def int) int {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// hasUrgentCarrier reports whether the real carrier underneath inner is a
+// StripedTransport that supports pieceFast out-of-order urgent delivery.
+func hasUrgentCarrier(t Transport) bool {
+	for t != nil {
+		switch v := t.(type) {
+		case *EncryptedTransport:
+			t = v.Transport
+		case *demuxSide:
+			t = v.d.raw
+		case *StripedTransport:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // NewBatchedTransport wraps inner with the coalescing layer. An optional
 // batchBytesHint (the first variadic value, when > 0) raises the default batch
 // size for a carrier whose per-connection limit is on message COUNT, not bytes
@@ -154,19 +181,24 @@ func NewBatchedTransport(inner Transport, batchBytesHint ...int) *BatchedTranspo
 	if len(batchBytesHint) > 0 && batchBytesHint[0] > 0 {
 		defBatchBytes = batchBytesHint[0]
 	}
+	strict := len(batchBytesHint) > 0 && batchBytesHint[0] > 0 && batchBytesHint[0] <= strictBatchHint
+	defFast := 0
+	if !strict && hasUrgentCarrier(inner) {
+		defFast = defaultFastBytes
+	}
 	_, enc := inner.(*EncryptedTransport)
 	b := &BatchedTransport{
 		Transport:     inner,
 		pooled:        enc,
 		queue:         make(chan []byte, batchQueueDepth),
 		fast:          make(chan []byte, ctrlQueueDepth),
-		fastBytes:     min(envInt("OPENFLUX_FAST_BYTES", defaultFastBytes), 65535),
+		fastBytes:     min(envIntNonNeg("OPENFLUX_FAST_BYTES", defFast), 65535),
 		ctrl:          make(chan []byte, ctrlQueueDepth),
 		stuckAfter:    time.Duration(envInt("OPENFLUX_BATCH_STUCK_MS", defaultStuckMs)) * time.Millisecond,
 		lingerMs:      envInt("OPENFLUX_BATCH_LINGER_MS", defaultLingerMs),
 		maxBatchBytes: min(envInt("OPENFLUX_BATCH_BYTES", defBatchBytes), maxFrameBytes-65537),
 		maxBatchCount: min(envInt("OPENFLUX_BATCH_COUNT", defaultMaxBatchCount), maxFrameRecords-1),
-		strictBatch:   len(batchBytesHint) > 0 && batchBytesHint[0] > 0 && batchBytesHint[0] <= strictBatchHint,
+		strictBatch:   strict,
 		stopCh:        make(chan struct{}),
 		space:         make(chan struct{}, 1),
 		budget:        int64(envInt("OPENFLUX_BATCH_QUEUE_KB", defaultQueueKB)) << 10,

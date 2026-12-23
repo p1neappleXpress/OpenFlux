@@ -177,56 +177,34 @@ func (g *CanvasVideoGenerator) GenerateKeyFrame(data []byte) []byte {
 	picID := uint16(g.frameSeq.Add(1) & 0x7fff)
 	tloIdx := uint8(g.frameSeq.Load() & 0xff)
 
-	// VP8 Payload Descriptor (RFC 7741)
-	desc := []byte{
-		0x90,                               // X=1, S=1, PID=0
-		0xe0,                               // I=1, L=1, T=1
-		byte(0x80 | ((picID >> 8) & 0x7f)), // M=1, PictureID[14:8]
-		byte(picID & 0xff),                 // PictureID[7:0]
-		tloIdx,                             // TL0PICIDX
-		0x00,                               // TID=0, Y=0, KEYIDX=0
-	}
-
-	// Body = [len:4 BE][data]
-	body := make([]byte, 4+len(data))
-	binary.BigEndian.PutUint32(body[0:4], uint32(len(data)))
-	copy(body[4:], data)
-
-	// Keyframe tag: key_frame=0, version=0, show_frame=1, first_part_size.
-	//
-	// A VP8 keyframe's first partition is the 10-byte uncompressed header and
-	// nothing else: 3 tag bytes, the 0x9d 0x01 0x2a start code, and 4 bytes of
-	// width/height. Everything after it is the compressed frame payload, which
-	// is where our tunnel bytes go. We used to declare
-	// first_part_size = len(body)+7, i.e. one partition spanning the whole
-	// frame. The sharing pipeline tolerated that and passed the packets
-	// through, but the camera pipeline runs a real VP8 depacketizer, which
-	// rejects a keyframe whose first partition exceeds 10 bytes - so a
-	// VIDEO track was ingested (the SFU answered with receiver reports) yet
-	// never forwarded a single data frame to subscribers.
-	//
-	// Note that CanvasVideoDecoder does not read first_part_size; it locates
-	// the start code and the length prefix directly, so this stays compatible
-	// with our own decoder.
+	// Single allocation for VP8 descriptor (6 B) + keyframe header (10 B) +
+	// length prefix (4 B) + payload.
 	const partSize = 10
-	tag0 := byte((partSize&0x07)<<5) | 0x10
+	tag0 := byte((partSize&0x07)<<5) | 0x10 // key_frame=0, show_frame=1
 	tag1 := byte((partSize >> 3) & 0xff)
 	tag2 := byte((partSize >> 11) & 0x1f)
-
 	w := uint16(g.width) & 0x3fff
 	h := uint16(g.height) & 0x3fff
 
-	frameHeader := []byte{
-		tag0, tag1, tag2,
-		0x9d, 0x01, 0x2a,
-		byte(w & 0xff), byte((w >> 8) & 0x3f),
-		byte(h & 0xff), byte((h >> 8) & 0x3f),
-	}
-
-	buf := make([]byte, 0, len(desc)+len(frameHeader)+len(body))
-	buf = append(buf, desc...)
-	buf = append(buf, frameHeader...)
-	buf = append(buf, body...)
+	buf := make([]byte, 6+10+4+len(data))
+	buf[0] = 0x90 // X=1, S=1, PID=0
+	buf[1] = 0xe0 // I=1, L=1, T=1
+	buf[2] = byte(0x80 | ((picID >> 8) & 0x7f))
+	buf[3] = byte(picID & 0xff)
+	buf[4] = tloIdx
+	buf[5] = 0x00
+	buf[6] = tag0
+	buf[7] = tag1
+	buf[8] = tag2
+	buf[9] = 0x9d
+	buf[10] = 0x01
+	buf[11] = 0x2a
+	buf[12] = byte(w & 0xff)
+	buf[13] = byte((w >> 8) & 0x3f)
+	buf[14] = byte(h & 0xff)
+	buf[15] = byte((h >> 8) & 0x3f)
+	binary.BigEndian.PutUint32(buf[16:20], uint32(len(data)))
+	copy(buf[20:], data)
 	return buf
 }
 
@@ -238,50 +216,49 @@ func (g *CanvasVideoGenerator) GenerateFramePacket(data []byte, picID uint16, tl
 		data = data[:maxVP8Payload]
 	}
 	firstByte := byte(0x90) // X=1, S=1, PID=0
+	hdrLen := 0
 	if continuation {
 		firstByte = 0x80 // X=1, S=0, PID=0
-	}
-	desc := []byte{
-		firstByte,
-		0xe0,
-		byte(0x80 | ((picID >> 8) & 0x7f)),
-		byte(picID & 0xff),
-		tloIdx,
-		0x00,
-	}
-	body := make([]byte, 4+len(data))
-	binary.BigEndian.PutUint32(body[0:4], uint32(len(data)))
-	copy(body[4:], data)
-
-	var frameHeader []byte
-	if !continuation {
-		if keyframe {
-			const partSize = 10
-			tag0 := byte((partSize&0x07)<<5) | 0x10 // key_frame=0, show_frame=1
-			tag1 := byte((partSize >> 3) & 0xff)
-			tag2 := byte((partSize >> 11) & 0x1f)
-			w := uint16(g.width) & 0x3fff
-			h := uint16(g.height) & 0x3fff
-			frameHeader = []byte{
-				tag0, tag1, tag2,
-				0x9d, 0x01, 0x2a,
-				byte(w & 0xff), byte((w >> 8) & 0x3f),
-				byte(h & 0xff), byte((h >> 8) & 0x3f),
-			}
-		} else {
-			// VP8 inter-frame: 3-byte uncompressed tag ONLY (bit 0 = 1 => inter-frame, show_frame=1).
-			const partSize = 10
-			tag0 := byte((partSize&0x07)<<5) | 0x11 // key_frame=1 (inter), show_frame=1
-			tag1 := byte((partSize >> 3) & 0xff)
-			tag2 := byte((partSize >> 11) & 0x1f)
-			frameHeader = []byte{tag0, tag1, tag2}
-		}
+	} else if keyframe {
+		hdrLen = 10
+	} else {
+		hdrLen = 3
 	}
 
-	buf := make([]byte, 0, len(desc)+len(frameHeader)+len(body))
-	buf = append(buf, desc...)
-	buf = append(buf, frameHeader...)
-	buf = append(buf, body...)
+	buf := make([]byte, 6+hdrLen+4+len(data))
+	buf[0] = firstByte
+	buf[1] = 0xe0
+	buf[2] = byte(0x80 | ((picID >> 8) & 0x7f))
+	buf[3] = byte(picID & 0xff)
+	buf[4] = tloIdx
+	buf[5] = 0x00
+
+	off := 6
+	if hdrLen == 10 {
+		const partSize = 10
+		w := uint16(g.width) & 0x3fff
+		h := uint16(g.height) & 0x3fff
+		buf[6] = byte((partSize&0x07)<<5) | 0x10 // key_frame=0, show_frame=1
+		buf[7] = byte((partSize >> 3) & 0xff)
+		buf[8] = byte((partSize >> 11) & 0x1f)
+		buf[9] = 0x9d
+		buf[10] = 0x01
+		buf[11] = 0x2a
+		buf[12] = byte(w & 0xff)
+		buf[13] = byte((w >> 8) & 0x3f)
+		buf[14] = byte(h & 0xff)
+		buf[15] = byte((h >> 8) & 0x3f)
+		off = 16
+	} else if hdrLen == 3 {
+		const partSize = 10
+		buf[6] = byte((partSize&0x07)<<5) | 0x11 // key_frame=1 (inter), show_frame=1
+		buf[7] = byte((partSize >> 3) & 0xff)
+		buf[8] = byte((partSize >> 11) & 0x1f)
+		off = 9
+	}
+
+	binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(data)))
+	copy(buf[off+4:], data)
 	return buf
 }
 

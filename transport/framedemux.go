@@ -107,6 +107,24 @@ func (s *demuxSide) Stop() error {
 
 func (s *demuxSide) Send(p []byte) error { return s.d.raw.Send(p) }
 
+// SendUrgent forwards urgent frames to the underlying carrier (UrgentSender)
+// so small interactive packets bypass queued bulk data in Session mode too.
+func (s *demuxSide) SendUrgent(p []byte) error {
+	if u, ok := s.d.raw.(UrgentSender); ok {
+		return u.SendUrgent(p)
+	}
+	return s.d.raw.Send(p)
+}
+
+// Backlog reports queued/in-flight bytes on the underlying carrier (Backlogged)
+// so BatchedTransport can detect active downloads in Session mode.
+func (s *demuxSide) Backlog() int {
+	if b, ok := s.d.raw.(Backlogged); ok {
+		return b.Backlog()
+	}
+	return 0
+}
+
 // SendWithHeadroom passes a record built with room for the carrier's header
 // on (HeadroomSender), or hands the carrier the payload alone.
 func (s *demuxSide) SendWithHeadroom(buf []byte) error {
