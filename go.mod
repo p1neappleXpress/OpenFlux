@@ -18,7 +18,7 @@ require (
 	github.com/dop251/goja_nodejs v0.0.0-20260918173711-b481721df8a2
 	github.com/google/uuid v1.6.0
 	github.com/jlaffaye/ftp v0.2.4
-	github.com/klauspost/compress v1.20.0
+	github.com/klauspost/compress v1.20.5
 	github.com/pierrec/lz4/v4 v4.1.27
 	github.com/pion/interceptor v0.1.49
 	github.com/pion/rtcp v1.2.18
